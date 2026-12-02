@@ -849,9 +849,11 @@ impl Pane {
         ui: &mut egui::Ui,
         profile: &Path,
         quick: bool,
+        basket: &mut crate::basket_ui::Basket,
     ) -> Option<String> {
         let mut open = None;
         let mut next = None;
+        let mut add = None;
         let refining = self.refine_at.is_some()
             || self.active == Some((self.id, SearchMode::Hybrid))
             || self
@@ -907,8 +909,21 @@ impl Pane {
                     )
                     .on_hover_text(format!("{}\n{}", hit.path, hit.evidence.label()));
                 if response.clicked() {
+                    self.keyboard_row = Some(row);
+                }
+                if response.double_clicked() {
                     open = Some(hit.path.clone());
                 }
+                response.context_menu(|ui| {
+                    if ui.button("打开文件").clicked() {
+                        open = Some(hit.path.clone());
+                        ui.close();
+                    }
+                    if ui.button("加入汇编篮").clicked() {
+                        add = Some(row);
+                        ui.close();
+                    }
+                });
                 if !quick {
                     ui.add(egui::Label::new(preview(hit)).truncate());
                 } else {
@@ -924,6 +939,11 @@ impl Pane {
         } else if let Some(error) = &self.error {
             ui.label(RichText::new("正文暂不可用").small().color(MUTED))
                 .on_hover_text(error);
+        }
+        if let Some((row, response)) = add.zip(self.results.as_ref()) {
+            basket.add(xs_content::basket::Item::from_content(
+                profile, response, row,
+            ));
         }
         if let Some(offset) = next {
             if let Err(error) = self.search(profile, ui.ctx(), offset) {
@@ -962,6 +982,15 @@ impl Pane {
 
     pub fn selected_row(&self) -> Option<usize> {
         self.keyboard_row
+    }
+
+    pub fn basket_selection(&self, profile: &Path) -> Option<Result<xs_content::basket::Item>> {
+        let response = self.results.as_ref()?;
+        let row = self.keyboard_row?;
+        response.hits.get(row)?;
+        Some(xs_content::basket::Item::from_content(
+            profile, response, row,
+        ))
     }
 
     pub fn select_row(&mut self, row: Option<usize>) {

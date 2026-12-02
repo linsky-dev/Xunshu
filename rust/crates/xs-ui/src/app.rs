@@ -694,6 +694,7 @@ struct App {
     body_index: BodyIndex,
     host_manages_body: bool,
     content: content::Pane,
+    basket: crate::basket_ui::Basket,
     close_after_content: bool,
     content_smoke_since: Option<Instant>,
     #[cfg(windows)]
@@ -1126,6 +1127,7 @@ impl App {
             body_index: BodyIndex::default(),
             host_manages_body: cfg!(windows) && args.mode == DesktopMode::Renderer,
             content: content::Pane::default(),
+            basket: crate::basket_ui::Basket::default(),
             close_after_content: false,
             content_smoke_since: None,
             #[cfg(windows)]
@@ -2145,8 +2147,17 @@ impl App {
                 ui.label(RichText::new(status).small().color(MUTED));
             }
         }
-        if let Some(path) = self.content.combined_results(ui, &self.data_dir, quick) {
+        let before = self.content.selected_row();
+        if let Some(path) =
+            self.content
+                .combined_results(ui, &self.data_dir, quick, &mut self.basket)
+        {
             self.open_body_result(&path, ui.ctx());
+        }
+        if self.content.selected_row() != before && self.content.selected_row().is_some() {
+            self.selected = None;
+            self.selected_app = None;
+            self.selected_connector = None;
         }
         self.content.has_visible_search()
     }
@@ -2498,6 +2509,20 @@ impl eframe::App for App {
         }
         self.desktop_messages(ctx);
         self.content.update(&self.data_dir, ctx);
+        if !ime_active
+            && self.wizard.is_none()
+            && !self.guide.is_open()
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::B))
+        {
+            let item = self.basket_selected();
+            self.basket.add(item);
+        }
+        if self.basket.is_open()
+            && !ime_active
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.basket.close();
+        }
         if !self.host_manages_body
             && !self.smoke_test
             && !self.close_after_content
@@ -2589,6 +2614,7 @@ impl eframe::App for App {
             View::Quick => self.quick_panel(ctx, ime_active, ime_committed),
         }
         self.compliance.show(ctx, &self.data_dir);
+        self.basket.show(ctx, &self.data_dir);
         if self.loading
             || self.searching
             || self.scan_cancel.is_some()

@@ -4,6 +4,7 @@
 
 mod activity;
 mod app;
+mod basket_ui;
 mod compliance_ui;
 mod connectors_ui;
 mod content;

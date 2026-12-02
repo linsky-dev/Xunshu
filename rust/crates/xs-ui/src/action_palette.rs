@@ -3,6 +3,28 @@
 use super::*;
 
 impl App {
+    pub(super) fn basket_selected(&self) -> Result<xs_content::basket::Item> {
+        if let Some(item) = self.content.basket_selection(&self.data_dir) {
+            return item;
+        }
+        let response = self.results.as_ref().context("请选择一条本地文件结果")?;
+        let hit = self
+            .selected
+            .and_then(|row| response.results.get(row))
+            .context("请选择一条本地文件结果")?;
+        ensure!(!hit.is_dir && hit.source == "local", "汇编篮只收集本地文件");
+        let index = self.index.as_ref().context("索引正在重新加载")?;
+        ensure!(
+            response.generation == index.generation(),
+            "搜索结果已更新，请重新选择"
+        );
+        let path = operations::authorize_indexed_open(&self.data_dir, index, hit.id)?;
+        let revision = index
+            .record_revision(hit.id)?
+            .context("请重新扫描后加入材料")?;
+        xs_content::basket::Item::from_filename(&self.data_dir, path, revision)
+    }
+
     #[cfg(windows)]
     pub(super) fn drag_result(&mut self, row: usize) {
         let result = (|| -> Result<()> {

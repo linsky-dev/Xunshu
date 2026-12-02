@@ -110,6 +110,7 @@ impl App {
                         if ui.small_button("打开主窗口 ↗").clicked() {
                             show_main = true;
                         }
+                        self.basket.button(ui);
                     });
                 });
             });

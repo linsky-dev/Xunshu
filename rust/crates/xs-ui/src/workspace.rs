@@ -97,6 +97,7 @@ impl App {
                         if ui.button("应用与连接器").clicked() {
                             self.connectors.toggle();
                         }
+                        self.basket.button(ui);
                     });
                 });
             });
@@ -748,6 +749,9 @@ impl App {
                     response.on_hover_text(&hit.path);
                 }
             });
+        if selected.is_some() && self.selected != selected {
+            self.content.select_row(None);
+        }
         self.selected = selected;
         if self.wizard.is_none()
             && self.selected.is_some()

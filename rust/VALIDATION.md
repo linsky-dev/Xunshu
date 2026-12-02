@@ -1,5 +1,9 @@
 # 寻枢 Rust 历史验证与当前版本差异
 
+## 95+ 升级 M5.2 材料汇编篮
+
+2026-12-02，Windows 11 和 WSL Debian 通过格式、严格 Clippy 和工作区测试。合成回归检查 ZIP 和目录的编号副本、双清单、已有目标拒绝、源文件内容保持及修订号变化后拒绝导出。汇编篮的原生键盘操作及正文剪贴板汇总仍需桌面交互验收。
+
 ## 95+ 升级 M6.1 后台收录节奏
 
 2026-12-02，Windows 11 与 WSL Debian 通过格式、严格 Clippy 和完整工作区测试。自动正文收录按修改时间降序，系统采样最多每秒一次。策略回归覆盖 CPU 超过 60%、电池供电、演示或全屏、插电恢复。Windows 调低后台工作进程优先级，Linux 工作进程使用较低的调度优先级。Linux 键鼠空闲和全屏检测尚未接入。当前保留原子发布，首次收录 1 分钟内可查询与后台 CPU P95 目标仍待验证。[Windows 演示状态定义](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/ne-shellapi-query_user_notification_state)
