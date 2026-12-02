@@ -1,8 +1,8 @@
 //! Explicit local scopes, strict settings, and cancellable metadata-only scanning.
 //!
 //! Public contract: `Settings::{load,save}`, `Scope::new`, `scan`, `volumes`,
-//! `suggested_roots`. `ScanReport.complete` is the only permission to replace an
-//! existing index; cancellation or ANY I/O error makes the report incomplete.
+//! `suggested_roots`。`ScanReport.complete` 表示配置范围已按收录策略遍历。
+//! 标准扫描的部分报告可刷新已读分支，真正未读到的分支由调用方保留。
 //! `OnDemandElevated` 在 Windows 上支持显式授权的整个本地卷。
 
 #[cfg(windows)]

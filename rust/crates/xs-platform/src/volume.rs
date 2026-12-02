@@ -19,8 +19,55 @@ pub struct VolumeCapability {
 }
 
 /// Suggestions only. Neither discovery nor these suggestions initiate a scan.
+#[cfg(windows)]
 pub fn suggested_roots() -> Vec<Scope> {
-    let base = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Documents, FOLDERID_Downloads};
+    desktop_paths()
+        .into_iter()
+        .chain(
+            [FOLDERID_Documents, FOLDERID_Downloads]
+                .iter()
+                .filter_map(known_folder),
+        )
+        .map(|path| Scope::new(path.into_os_string().into_string().expect("已验证 UTF-8")))
+        .collect()
+}
+
+#[cfg(windows)]
+pub(crate) fn desktop_paths() -> Vec<PathBuf> {
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_PublicDesktop};
+    [FOLDERID_Desktop, FOLDERID_PublicDesktop]
+        .iter()
+        .filter_map(known_folder)
+        .collect()
+}
+
+#[cfg(windows)]
+fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::{
+        Globalization::lstrlenW,
+        System::Com::CoTaskMemFree,
+        UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY},
+    };
+    let mut value = null_mut();
+    // 读取当前配置的目录。系统无需访问目录，也不会创建目录。
+    let result =
+        unsafe { SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY as u32, null_mut(), &mut value) };
+    if value.is_null() {
+        return None;
+    }
+    let text = (result >= 0).then(|| unsafe {
+        String::from_utf16(std::slice::from_raw_parts(value, lstrlenW(value) as usize))
+    });
+    unsafe { CoTaskMemFree(value.cast()) };
+    let path = PathBuf::from(text?.ok()?);
+    crate::local::normalize_path(&path).ok()
+}
+
+#[cfg(not(windows))]
+pub fn suggested_roots() -> Vec<Scope> {
+    let base = std::env::var_os("HOME");
     let Some(base) = base else { return Vec::new() };
     ["Desktop", "Documents", "Downloads"]
         .into_iter()

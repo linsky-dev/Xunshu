@@ -436,6 +436,10 @@ pub(crate) fn is_smart_excluded(scope: &Scope, path: &Path) -> bool {
     // Applied below the explicitly selected root only. A separately selected
     // deeper root has its own policy and is visited separately.
     let skip = Path::new(&scope.path).components().count();
+    #[cfg(windows)]
+    if windows_system_path(path, skip) {
+        return true;
+    }
     path.components().skip(skip).any(|c| {
         let s = c.as_os_str().to_string_lossy();
         [
@@ -453,6 +457,34 @@ pub(crate) fn is_smart_excluded(scope: &Scope, path: &Path) -> bool {
         .iter()
         .any(|name| s.eq_ignore_ascii_case(name))
     })
+}
+
+/// 仅排除卷根的系统专用项和 Windows 应用包目录，同名用户文件仍可检索。
+#[cfg(windows)]
+fn windows_system_path(path: &Path, scope_depth: usize) -> bool {
+    let mut names = path.components().skip(2);
+    let Some(first) = names.next().and_then(|name| name.as_os_str().to_str()) else {
+        return false;
+    };
+    (scope_depth < 3
+        && [
+            "Config.Msi",
+            "PerfLogs",
+            "hiberfil.sys",
+            "pagefile.sys",
+            "swapfile.sys",
+            "DumpStack.log",
+            "DumpStack.log.tmp",
+            "WindowsApps",
+        ]
+        .iter()
+        .any(|name| first.eq_ignore_ascii_case(name)))
+        || (scope_depth < 4
+            && first.eq_ignore_ascii_case("Program Files")
+            && names
+                .next()
+                .and_then(|name| name.as_os_str().to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("WindowsApps")))
 }
 
 // Every legacy top-level key is explicit. Ignored preferences remain preserved in

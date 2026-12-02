@@ -19,7 +19,7 @@ This crate provides strict settings, explicit local scopes, pinned file access, 
 - `pub fn volumes()->Result<Vec<VolumeCapability>>` and `pub fn suggested_roots()->Vec<Scope>` (never scan automatically).
 - `pub struct VolumeCapability { pub root:String, pub label:String, pub filesystem:String, pub local:bool, pub fixed:bool, pub standard_supported:bool, pub mft_supported:bool, pub reason:String }`.
 
-**Complete is false for every scan IO error or cancellation.** Read/link/mount policy guards are not user-toggleable. No scanner opens file contents.
+`complete` 说明已按策略完成配置范围的文件名扫描。取消、无法枚举的目录以及其他覆盖错误仍标记为部分覆盖。Windows 文件单独打开受阻时，如果安全的目录枚举已取得普通文件名称，标准扫描保存该名称并增加 `ScanReport.filename_only`。该结果缺少已验证的文件身份。Windows 标准扫描将配置范围内的实际桌面和公共桌面提前处理，并沿用原范围过滤规则。扫描器只读取元数据。
 
 ## 本轮平台接口
 

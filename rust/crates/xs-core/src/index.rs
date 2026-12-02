@@ -426,6 +426,23 @@ impl IndexBuilder {
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
+
+    /// 查询本轮已收录的路径，避免为每条记录复制完整路径。
+    pub(crate) fn local_names(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.records
+            .as_chunks::<RECORD_BYTES>()
+            .0
+            .iter()
+            .filter(|row| self.sources[read32(*row, 12) as usize] == "local")
+            .map(|row| {
+                let start = read32(row, 0) as usize;
+                let len = read32(row, 4) as usize;
+                let parent = &self.parents[read32(row, 8) as usize];
+                let name = std::str::from_utf8(&self.names[start..start + len])
+                    .expect("文件名已通过 UTF-8 校验");
+                (parent.as_str(), name)
+            })
+    }
     pub fn set_coverage_complete(&mut self, complete: bool) {
         self.partial_coverage = !complete;
     }

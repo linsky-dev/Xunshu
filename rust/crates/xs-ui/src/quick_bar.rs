@@ -215,8 +215,18 @@ impl App {
                     ui.separator();
                 }
                 let body_hits = self.show_body_results(ui, true);
-                if let Some(error) = self.search_error.as_ref().or(self.error.as_ref()) {
-                    ui.colored_label(ERROR, format!("操作未完成：{error}"));
+                if let Some(error) = self.error.as_deref() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(error.lines().next().unwrap_or(error))
+                                .small()
+                                .color(ERROR),
+                        )
+                        .truncate(),
+                    );
+                }
+                if let Some(error) = &self.search_error {
+                    ui.colored_label(ERROR, format!("搜索未完成：{error}"));
                     if self.search_error.as_deref() == Some(SEARCH_TIMEOUT)
                         && ui.button("重试搜索").clicked()
                     {

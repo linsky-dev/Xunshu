@@ -52,6 +52,8 @@ pub struct ScanReport {
     pub skipped_non_utf8: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub skipped_disappeared: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub filename_only: u64,
     pub skipped_mounts: u64,
     pub skipped_excluded: u64,
     pub skipped_special: u64,
@@ -580,6 +582,10 @@ mod implementation {
 mod implementation {
     use super::*;
     use crate::local::imp::{file_info, guard, Guard};
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     };
@@ -791,6 +797,60 @@ mod implementation {
         progress: &mut impl FnMut(ScanProgress),
         output: &mut Option<BatchOutput<'_>>,
     ) -> Result<()> {
+        let scopes = prioritize_desktops(scopes, hard, crate::volume::desktop_paths());
+        walk_scopes(&scopes, hard, cancel, report, state, progress, output)
+    }
+
+    fn prioritize_desktops(
+        scopes: &[Scope],
+        hard: &[PathBuf],
+        desktops: Vec<PathBuf>,
+    ) -> Vec<Scope> {
+        let mut prioritized = Vec::new();
+        for folder in desktops {
+            if excluded(&folder, hard)
+                || prioritized
+                    .iter()
+                    .any(|s: &Scope| same_path(&folder, Path::new(&s.path)))
+            {
+                continue;
+            }
+            let Some(policy) = scope_for(scopes, &folder) else {
+                continue;
+            };
+            if is_smart_excluded(policy, &folder) {
+                continue;
+            }
+            let mut desktop = policy.clone();
+            desktop.path = folder.to_str().expect("桌面路径已通过校验").to_owned();
+            // 保存的整盘范围已经覆盖该目录。正常缺失的派生桌面路径不构成扫描故障。
+            if !same_path(&folder, Path::new(&policy.path))
+                && matches!(guard(&folder, false), Err(PlatformError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound)
+            {
+                continue;
+            }
+            prioritized.push(desktop);
+        }
+        for scope in scopes {
+            if !prioritized
+                .iter()
+                .any(|s| same_path(Path::new(&s.path), Path::new(&scope.path)))
+            {
+                prioritized.push(scope.clone());
+            }
+        }
+        prioritized
+    }
+
+    fn walk_scopes(
+        scopes: &[Scope],
+        hard: &[PathBuf],
+        cancel: &AtomicBool,
+        report: &mut ScanReport,
+        state: &mut ScanProgress,
+        progress: &mut impl FnMut(ScanProgress),
+        output: &mut Option<BatchOutput<'_>>,
+    ) -> Result<()> {
         for scope in scopes {
             if cancel.load(Ordering::Acquire) {
                 report.cancelled = true;
@@ -890,6 +950,21 @@ mod implementation {
                     report.skipped_excluded += 1;
                     continue;
                 }
+                let metadata = match item.metadata() {
+                    Ok(metadata) => metadata,
+                    Err(error) => {
+                        report.child_error(&path, crate::local::io_error(&path, error));
+                        continue;
+                    }
+                };
+                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    report.skipped_links += 1;
+                    continue;
+                }
+                if !policy.accepts(&path, metadata.is_dir()) {
+                    notify(&path, state, report, progress, output)?;
+                    continue;
+                }
                 // Parent chain is held without FILE_SHARE_WRITE/DELETE, so it
                 // cannot be exchanged or converted to a reparse point during I/O.
                 let child = match guard(&path, false) {
@@ -900,8 +975,14 @@ mod implementation {
                         report.skipped_links += 1;
                         continue;
                     }
-                    Err(e) => {
-                        report.child_error(&path, e);
+                    Err(error) => {
+                        if let Some(entry) = enumerated_filename(&path, &metadata, &error) {
+                            report.entries.push(entry);
+                            report.filename_only += 1;
+                            notify(&path, state, report, progress, output)?;
+                        } else {
+                            report.child_error(&path, error);
+                        }
                         continue;
                     }
                 };
@@ -953,6 +1034,46 @@ mod implementation {
         }
         Ok(())
     }
+
+    /// Windows 目录枚举已取得名称和属性。单独打开失败时保留普通文件名，
+    /// 但不附加未经句柄核验的文件身份。目录或祖先错误仍由遍历报告处理。
+    fn enumerated_filename(
+        path: &Path,
+        metadata: &std::fs::Metadata,
+        error: &PlatformError,
+    ) -> Option<FileEntry> {
+        let PlatformError::Io {
+            path: failed,
+            source,
+        } = error
+        else {
+            return None;
+        };
+        if !metadata.is_file()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || !same_path(Path::new(failed), path)
+            || !source.raw_os_error().is_some_and(|code| {
+                matches!(
+                    code as u32,
+                    ERROR_ACCESS_DENIED | ERROR_LOCK_VIOLATION | ERROR_SHARING_VIOLATION
+                )
+            })
+        {
+            return None;
+        }
+        Some(FileEntry {
+            path: path.to_str()?.to_owned(),
+            size: metadata.file_size(),
+            modified: crate::revision::imp::time(metadata.last_write_time() as i64).seconds,
+            is_dir: false,
+            source: "local".into(),
+            revision: None,
+            created: (metadata.creation_time() != 0)
+                .then(|| crate::revision::imp::time(metadata.creation_time() as i64)),
+            attributes: Some(metadata.file_attributes()),
+        })
+    }
+
     fn entry(
         path: &Path,
         info: &windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION,
@@ -979,6 +1100,121 @@ mod implementation {
                 .and_then(|file| crate::revision::imp::from_info(file, path, info).ok()),
             created: (created != 0).then(|| crate::revision::imp::time(created as i64)),
             attributes: Some(info.dwFileAttributes),
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn desktop_priority_preserves_scope_and_exclusions() {
+            let temporary = tempfile::tempdir().unwrap();
+            let root = temporary.path().join("volume");
+            let desktop = root.join("redirected").join("Desktop");
+            let public = root.join("Public").join("Desktop");
+            let cache = root.join(".cache").join("Desktop");
+            let elsewhere = temporary.path().join("unapproved").join("Desktop");
+            for folder in [&desktop, &public, &cache, &elsewhere] {
+                std::fs::create_dir_all(folder).unwrap();
+            }
+            let mut scope = Scope::new(root.to_str().unwrap());
+            scope.extensions = Some(vec!["pdf".into()]);
+            let scopes = prioritize_desktops(
+                &[scope.clone()],
+                std::slice::from_ref(&public),
+                vec![desktop.clone(), public.clone(), cache, elsewhere],
+            );
+            assert_eq!(scopes.len(), 2);
+            assert_eq!(Path::new(&scopes[0].path), desktop);
+            assert_eq!(scopes[0].extensions, scope.extensions);
+            assert_eq!(scopes[1], scope);
+        }
+
+        #[test]
+        fn smart_exclusions_apply_to_system_paths_instead_of_same_named_user_files() {
+            let scope = Scope::new("C:\\");
+            for path in [
+                r"C:\Config.Msi",
+                r"C:\pagefile.sys",
+                r"C:\Program Files\WindowsApps\x",
+            ] {
+                assert!(is_smart_excluded(&scope, Path::new(path)), "{path}");
+            }
+            for path in [
+                r"C:\Users\Example\Desktop\pagefile.sys",
+                r"C:\Users\Example\Desktop\Config.Msi",
+            ] {
+                assert!(!is_smart_excluded(&scope, Path::new(path)), "{path}");
+            }
+            let explicit = Scope::new(r"C:\Config.Msi");
+            assert!(!is_smart_excluded(&explicit, Path::new(&explicit.path)));
+            assert!(!is_smart_excluded(
+                &explicit,
+                Path::new(r"C:\Config.Msi\allowed.bin")
+            ));
+        }
+
+        #[test]
+        fn occupied_file_does_not_hide_desktop_or_lose_its_filename() {
+            use std::os::windows::fs::OpenOptionsExt;
+            let temporary = tempfile::tempdir().unwrap();
+            let desktop = temporary.path().join("Desktop");
+            std::fs::create_dir(&desktop).unwrap();
+            let file = desktop.join("设计心理学.pdf");
+            std::fs::write(&file, b"synthetic").unwrap();
+            let occupied = temporary.path().join("occupied.exe");
+            let _lock = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .share_mode(0)
+                .open(&occupied)
+                .unwrap();
+            let settings = Settings {
+                roots: vec![Scope::new(temporary.path().to_str().unwrap())],
+                ..Default::default()
+            };
+            let report = scan(&settings, &AtomicBool::new(false), |_| {}).unwrap();
+            assert!(report.complete, "{:?}", report.errors);
+            assert!(report
+                .entries
+                .iter()
+                .any(|entry| Path::new(&entry.path) == file));
+            assert!(report
+                .entries
+                .iter()
+                .any(|entry| Path::new(&entry.path) == occupied));
+            let metadata = |path: &Path| {
+                std::fs::read_dir(temporary.path())
+                    .unwrap()
+                    .map(|entry| entry.unwrap())
+                    .find(|entry| entry.path() == path)
+                    .unwrap()
+                    .metadata()
+                    .unwrap()
+            };
+            let error = |path: &Path, code| {
+                crate::local::io_error(path, std::io::Error::from_raw_os_error(code))
+            };
+            for code in [
+                ERROR_ACCESS_DENIED,
+                ERROR_SHARING_VIOLATION,
+                ERROR_LOCK_VIOLATION,
+            ] {
+                let fallback = enumerated_filename(
+                    &occupied,
+                    &metadata(&occupied),
+                    &error(&occupied, code as i32),
+                )
+                .unwrap();
+                assert!(fallback.revision.is_none());
+                assert_eq!(Path::new(&fallback.path), occupied);
+            }
+            assert!(enumerated_filename(
+                &desktop,
+                &metadata(&desktop),
+                &error(&desktop, ERROR_ACCESS_DENIED as i32)
+            )
+            .is_none());
         }
     }
 }

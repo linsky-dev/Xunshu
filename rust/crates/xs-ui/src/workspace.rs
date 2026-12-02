@@ -384,6 +384,20 @@ impl App {
                 });
             }
             if let Some(notice) = &self.notice { ui.add_space(10.0); ui.label(RichText::new(notice).size(12.0).color(MUTED)); }
+            if !self.scan_issues.is_empty() {
+                egui::CollapsingHeader::new(format!("扫描详情 · {} 个读取问题", self.scan_issue_count))
+                    .id_salt("scan_issues")
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt("scan_issue_list").max_height(90.0).show(ui, |ui| {
+                            for issue in &self.scan_issues {
+                                ui.label(RichText::new(issue).size(12.0).color(MUTED));
+                            }
+                            if self.scan_issue_count > self.scan_issues.len() {
+                                ui.label(RichText::new(format!("另有 {} 个读取问题。", self.scan_issue_count - self.scan_issues.len())).small().color(MUTED));
+                            }
+                        });
+                    });
+            }
             self.scan_panel(ui);
             let app_hits = self.matching_apps();
             let connector_hits = self.matching_connectors();

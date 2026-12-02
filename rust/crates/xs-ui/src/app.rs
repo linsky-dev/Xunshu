@@ -475,7 +475,11 @@ pub(crate) struct ScanSummary {
     cancelled: bool,
     elapsed_ms: f64,
     errors: Vec<String>,
+    #[serde(default)]
+    error_count: usize,
     skipped: u64,
+    #[serde(default)]
+    filename_only: u64,
     #[serde(default)]
     skipped_disappeared: u64,
     #[serde(default)]
@@ -500,6 +504,12 @@ impl ScanSummary {
             detail.push_str(&format!(
                 " 有 {} 项文件名编码无法收录。",
                 self.skipped_non_utf8
+            ));
+        }
+        if self.filename_only > 0 {
+            detail.push_str(&format!(
+                " 有 {} 项暂时只能按文件名搜索。",
+                self.filename_only
             ));
         }
         detail
@@ -646,6 +656,8 @@ struct App {
     selected_app: Option<usize>,
     selected_connector: Option<usize>,
     search_error: Option<String>,
+    scan_issues: Vec<String>,
+    scan_issue_count: usize,
     scan_request: u64,
     scan_cancel: Option<Arc<AtomicBool>>,
     scan_progress: Option<ScanProgress>,
@@ -773,6 +785,12 @@ pub(crate) fn run_scan(
         indexed: outcome.indexed,
         cancelled: outcome.report.cancelled,
         elapsed_ms: outcome.elapsed_ms,
+        error_count: outcome
+            .report
+            .errors
+            .iter()
+            .filter(|error| error.kind != "non_utf8")
+            .count(),
         errors: outcome
             .report
             .errors
@@ -792,6 +810,7 @@ pub(crate) fn run_scan(
             + outcome.report.skipped_special,
         skipped_disappeared: outcome.report.skipped_disappeared,
         skipped_non_utf8: outcome.report.skipped_non_utf8,
+        filename_only: outcome.report.filename_only,
     })
     .map_err(|error| format!("{error:#}"))
 }
@@ -1080,6 +1099,8 @@ impl App {
             selected_app: None,
             selected_connector: None,
             search_error: None,
+            scan_issues: Vec::new(),
+            scan_issue_count: 0,
             scan_request: 0,
             scan_cancel: None,
             scan_progress: None,
@@ -1710,6 +1731,8 @@ impl App {
             self.scan_cancel = Some(Arc::new(AtomicBool::new(false)));
             self.scan_started = Some(Instant::now());
             self.scan_progress = None;
+            self.scan_issues.clear();
+            self.scan_issue_count = 0;
             self.error = None;
             self.notice = Some("正在扫描已配置的本地范围；可继续搜索当前索引。".into());
         }
@@ -1872,6 +1895,8 @@ impl App {
                     self.scan_progress = None;
                     self.scan_started = None;
                     if let Ok(summary) = &result {
+                        self.scan_issues.clone_from(&summary.errors);
+                        self.scan_issue_count = summary.error_count.max(summary.errors.len());
                         runtime_log::event(
                             runtime_log::Event::ScanFinished,
                             [
@@ -1908,18 +1933,15 @@ impl App {
                         Ok(summary) if summary.published => {
                             self.reload(ctx);
                             self.notice = Some(format!(
-                                "{}，已发布的 {} 项仍可搜索，收录范围尚未覆盖完整。{}",
+                                "{}，本轮已更新 {} 项可搜索记录。未能读取的位置可展开查看。{}",
                                 if summary.cancelled {
                                     "扫描已取消"
                                 } else {
-                                    "扫描未完整完成"
+                                    "部分位置未能完成扫描"
                                 },
                                 summary.indexed,
                                 summary.skipped_notice(),
                             ));
-                            if !summary.errors.is_empty() {
-                                self.error = Some(summary.errors.join("\n"));
-                            }
                         }
                         Ok(summary) => {
                             let status = if summary.cancelled {
@@ -1928,9 +1950,6 @@ impl App {
                                 "本次扫描未覆盖完整，仍保留原索引。可在侧栏选“补扫单个目录”刷新需要的收录目录。"
                             };
                             self.notice = Some(format!("{status}{}", summary.skipped_notice()));
-                            if !summary.errors.is_empty() {
-                                self.error = Some(summary.errors.join("\n"));
-                            }
                         }
                         Err(e) => self.error = Some(format!("扫描失败，原索引未替换：{e}")),
                     }

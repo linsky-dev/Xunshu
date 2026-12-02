@@ -5,7 +5,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::Serialize;
 use std::{
     borrow::Cow,
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -353,21 +353,29 @@ fn rebuild_inner(
         report.cancelled = true;
         report.complete = false;
     }
-    if !report.complete {
+    if report.cancelled
+        || (!report.complete && (settings.mode != xs_platform::SpeedMode::Standard || indexed == 0))
+    {
         return Ok(unpublished(start, indexed, report));
     }
     if let Some(previous) = previous {
+        let preserve = if !report.complete && previous.scope_token() == token {
+            unobserved_local_rows(&previous, &builder, &report, cancel)?
+        } else {
+            BTreeSet::new()
+        };
         for id in 0..previous.len() as u32 {
             if id % 256 == 0 && cancel.load(Ordering::Relaxed) {
                 report.cancelled = true;
                 report.complete = false;
                 return Ok(unpublished(start, indexed, report));
             }
-            if previous.record(id)?.source != "local" {
+            if preserve.contains(&id) || previous.record(id)?.source != "local" {
                 builder.add_from_index(&previous, id)?;
             }
         }
     }
+    builder.set_coverage_complete(report.complete);
     set_native_checkpoint(&mut builder, &report);
     let index = builder.finish(generation)?;
     ensure!(
@@ -389,6 +397,79 @@ fn rebuild_inner(
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         report,
     })
+}
+
+/// 只保留读失败分支中未观察到的旧记录。已扫通的目录照常处理删除和改名。
+fn unobserved_local_rows(
+    previous: &Index,
+    observed: &IndexBuilder,
+    report: &ScanReport,
+    cancel: &AtomicBool,
+) -> Result<BTreeSet<u32>> {
+    let failed: Vec<_> = report
+        .errors
+        .iter()
+        .filter(|error| error.kind != "non_utf8")
+        .map(|error| Path::new(&error.path))
+        .filter(|path| xs_platform::local_path_within(path, path).is_ok())
+        .collect();
+    if failed.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+
+    let mut cached_parents = HashMap::new();
+    let mut candidates = HashMap::<String, HashMap<String, u32>>::new();
+    for id in 0..previous.len() as u32 {
+        if id % 256 == 0 && cancel.load(Ordering::Relaxed) {
+            return Ok(BTreeSet::new());
+        }
+        let record = previous.record(id)?;
+        if record.source != "local" {
+            continue;
+        }
+        let (parent, name) = crate::index::split_path(&record.path)?;
+        let parent_failed = match cached_parents.get(parent) {
+            Some(state) => *state,
+            None => {
+                let mut state = (false, false);
+                if !parent.is_empty() {
+                    for failure in &failed {
+                        state.0 |= xs_platform::local_path_within(Path::new(parent), failure)?;
+                        if let Some(failure_parent) = failure.parent() {
+                            state.1 |=
+                                xs_platform::local_path_within(failure_parent, Path::new(parent))?;
+                        }
+                    }
+                }
+                cached_parents.insert(parent.to_owned(), state);
+                state
+            }
+        };
+        if parent_failed.0
+            || (parent_failed.1 || name.is_empty() || parent.is_empty())
+                && failed.iter().any(|failure| {
+                    xs_platform::local_path_within(Path::new(&record.path), failure)
+                        .unwrap_or(false)
+                })
+        {
+            candidates
+                .entry(parent.to_owned())
+                .or_default()
+                .insert(name.to_owned(), id);
+        }
+    }
+    for (n, (parent, name)) in observed.local_names().enumerate() {
+        if n % 256 == 0 && cancel.load(Ordering::Relaxed) {
+            return Ok(BTreeSet::new());
+        }
+        if let Some(names) = candidates.get_mut(parent) {
+            names.remove(name);
+        }
+    }
+    Ok(candidates
+        .into_values()
+        .flat_map(HashMap::into_values)
+        .collect())
 }
 
 const SCAN_BATCH: usize = 4096;
@@ -828,6 +909,58 @@ mod tests {
             .unwrap();
         assert_eq!(result.total, 1);
         assert!(!result.coverage_complete && !result.complete);
+    }
+
+    #[test]
+    fn partial_rescan_refreshes_desktop_and_keeps_only_unread_branch() {
+        let temporary = tempfile::tempdir().unwrap();
+        let data = temporary.path().join("profile");
+        let desktop = temporary.path().join("redirected").join("Desktop");
+        let unavailable = temporary.path().join("unavailable");
+        std::fs::create_dir_all(&desktop).unwrap();
+        std::fs::create_dir(&unavailable).unwrap();
+        let stale = desktop.join("obsolete.txt");
+        let retained = unavailable.join("retain-during-outage.txt");
+        std::fs::write(&stale, b"old").unwrap();
+        std::fs::write(&retained, b"old").unwrap();
+        let settings = Settings {
+            roots: [&desktop, &unavailable]
+                .map(|path| xs_platform::Scope::new(path.to_str().unwrap()))
+                .into(),
+            ..Default::default()
+        };
+        save_settings(&data, &settings).unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(rebuild(&data, &cancel, |_| {}).unwrap().report.complete);
+        std::fs::rename(&unavailable, temporary.path().join("offline")).unwrap();
+        std::fs::remove_file(stale).unwrap();
+        std::fs::write(desktop.join("设计心理学.pdf"), b"new").unwrap();
+
+        let outcome = rebuild(&data, &cancel, |_| {}).unwrap();
+        assert!(outcome.published && !outcome.report.complete);
+        assert_eq!(outcome.report.errors.len(), 1);
+        let index = load_index(&data).unwrap();
+        assert_eq!(index.generation(), 2);
+        for (query, expected) in [
+            ("设计心理学 pdf", 1),
+            ("obsolete", 0),
+            ("retain-during-outage", 1),
+        ] {
+            let hits = index.search(query, &Default::default(), None).unwrap();
+            assert_eq!(hits.total, expected, "{query}");
+            assert!(!hits.coverage_complete);
+        }
+        std::fs::create_dir(&unavailable).unwrap();
+        assert!(rebuild(&data, &cancel, |_| {}).unwrap().report.complete);
+        let current = load_index(&data).unwrap();
+        assert!(current.coverage_complete());
+        assert_eq!(
+            current
+                .search("retain-during-outage", &Default::default(), None)
+                .unwrap()
+                .total,
+            0
+        );
     }
 
     #[test]

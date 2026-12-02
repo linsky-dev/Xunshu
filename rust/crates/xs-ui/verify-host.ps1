@@ -9,6 +9,7 @@ param(
     [switch]$CheckWizard,
     [switch]$CheckCategoryFilters,
     [switch]$CheckFolderRefresh,
+    [switch]$CheckPartialScan,
     [string]$FixtureRoot = ''
 )
 
@@ -21,7 +22,7 @@ $cliPath = (Resolve-Path -LiteralPath $Cli).Path
 if ([IO.Path]::GetDirectoryName($uiPath) -ne [IO.Path]::GetDirectoryName($cliPath)) {
     throw 'xs-ui.exe 和 xunshu.exe 必须位于同一构建目录。'
 }
-if ($CheckAccessibility -or $CheckDiagnostics -or $CheckWizard -or $CheckCategoryFilters -or $CheckFolderRefresh) {
+if ($CheckAccessibility -or $CheckDiagnostics -or $CheckWizard -or $CheckCategoryFilters -or $CheckFolderRefresh -or $CheckPartialScan) {
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 }
 
@@ -237,7 +238,7 @@ if ($CheckCategoryFilters) {
     [void][IO.Directory]::CreateDirectory((Join-Path $documents '合成报告-目录.pdf'))
 }
 $init = @('--data-dir', $profile, 'init', '--root', $documents)
-if ($CheckFolderRefresh) {
+if ($CheckFolderRefresh -or $CheckPartialScan) {
     $sibling = Join-Path $fixture 'sibling'
     $null = New-Item -ItemType Directory -Path $sibling
     $init += @('--root', $sibling)
@@ -319,6 +320,31 @@ try {
         } '托盘宿主完成并发布指定目录补扫'
         $folderRefresh = $true
     }
+    $partialScan = $null
+    if ($CheckPartialScan) {
+        # 使已配置的合成根暂时不可用，保留其他位置的搜索能力。
+        [IO.Directory]::Delete($sibling)
+        try {
+            $scan = Wait-Fixture { Find-AccessibleItem $main.Window '重新扫描范围' } '全范围扫描入口'
+            $scan.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+            $null = Wait-Fixture { Find-AccessibleItem $main.Window '扫描详情 · 1 个读取问题' } '主窗口折叠显示扫描诊断'
+            Invoke-Activation @('--data-dir', $profile, '--quick', '--query', '合成报告')
+            $quickPartial = Wait-Fixture { Find-Renderer $hostProcess.Id '寻枢 · 快捷搜索' } '部分覆盖时切换快捷窗'
+            $null = Wait-Fixture {
+                $window = [System.Windows.Automation.AutomationElement]::FromHandle($quickPartial.Window)
+                $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition) |
+                    Where-Object { $_.Current.Name -like '合成报告.txt*' } | Select-Object -First 1
+            } '快捷窗照常显示文件命中'
+            if (Find-AccessibleItem $quickPartial.Window '扫描详情 · 1 个读取问题') {
+                throw '快捷窗显示了扫描诊断详情。'
+            }
+            Invoke-Activation @('--data-dir', $profile, '--query', '合成报告')
+            $main = Wait-Fixture { Find-Renderer $hostProcess.Id '寻枢 · 本地文件搜索' } '返回主窗口'
+            $partialScan = $true
+        } finally {
+            [void][IO.Directory]::CreateDirectory($sibling)
+        }
+    }
     $diagnosticsPanel = $null
     $diagnosticsCliExport = $null
     if ($CheckDiagnostics) {
@@ -391,7 +417,7 @@ try {
         $cjkFont = $true
     }
     $wizard = if ($CheckWizard) { Test-Wizard $fixture } else { $null }
-    [pscustomobject]@{ result = '通过'; fixture = $fixture; hidden_private_bytes = $privateBytes; native_window = $true; single_instance = $true; tray_registered = $true; minimize_to_tray = $true; tray_activation_dispatch = $true; hotkey_dispatch = $true; physical_ctrl = $false; hidden_watch = $true; exit_cleanup = $true; content_preview = $contentPreview; cjk_font = $cjkFont; windows_uia = $accessibility; filename_category_filters = $categoryFilters; targeted_folder_refresh = $folderRefresh; diagnostics_panel_uia = $diagnosticsPanel; diagnostics_cli_export = $diagnosticsCliExport; synthetic_wizard = $wizard } | ConvertTo-Json
+    [pscustomobject]@{ result = '通过'; fixture = $fixture; hidden_private_bytes = $privateBytes; native_window = $true; single_instance = $true; tray_registered = $true; minimize_to_tray = $true; tray_activation_dispatch = $true; hotkey_dispatch = $true; physical_ctrl = $false; hidden_watch = $true; exit_cleanup = $true; content_preview = $contentPreview; cjk_font = $cjkFont; windows_uia = $accessibility; filename_category_filters = $categoryFilters; targeted_folder_refresh = $folderRefresh; partial_scan_uia = $partialScan; diagnostics_panel_uia = $diagnosticsPanel; diagnostics_cli_export = $diagnosticsCliExport; synthetic_wizard = $wizard } | ConvertTo-Json
 } finally {
     if (!$hostProcess.HasExited) { $hostProcess.Kill(); $hostProcess.WaitForExit() }
     $hostProcess.Dispose()
