@@ -60,11 +60,18 @@ enum Exported {
 
 type Outcome = Result<(Snapshot, Exported), &'static str>;
 
+pub(crate) enum Action {
+    None,
+    Rebuild,
+    Configure,
+}
+
 #[derive(Default)]
 pub(crate) struct Pane {
     open: bool,
     destination: String,
     probe_path: String,
+    focus_probe: bool,
     probe_result: Option<String>,
     pending: Option<Receiver<Outcome>>,
     snapshot: Option<Snapshot>,
@@ -79,6 +86,11 @@ impl Pane {
             self.start(ctx, dir, Task::Read);
         }
         self.open = true;
+    }
+
+    pub(crate) fn open_probe(&mut self, ctx: &egui::Context, dir: &Path) {
+        self.open(ctx, dir);
+        self.focus_probe = true;
     }
 
     fn start(&mut self, ctx: &egui::Context, dir: &Path, task: Task) {
@@ -124,7 +136,7 @@ impl Pane {
         self.pending = Some(rx);
     }
 
-    /// 返回用户显式触发的重建请求，调用方继续使用既有扫描授权入口。
+    /// 交给工作台执行显式请求，复用现有的授权入口。
     pub(crate) fn show(
         &mut self,
         ctx: &egui::Context,
@@ -133,7 +145,7 @@ impl Pane {
         current_generation: Option<u64>,
         progress: Option<&ScanProgress>,
         can_rebuild: bool,
-    ) -> bool {
+    ) -> Action {
         if let Some(receiver) = &self.pending {
             match receiver.try_recv() {
                 Ok(Ok((snapshot, exported))) => {
@@ -157,11 +169,11 @@ impl Pane {
             }
         }
         if !self.open {
-            return false;
+            return Action::None;
         }
         let mut open = true;
         let mut task = None;
-        let mut rebuild = false;
+        let mut action = Action::None;
         egui::Window::new("索引状态与诊断")
             .open(&mut open)
             .default_width(500.0)
@@ -198,9 +210,12 @@ impl Pane {
                     {
                         task = Some(Task::Read);
                     }
-                    rebuild = ui
+                    if ui
                         .add_enabled(can_rebuild, egui::Button::new("重新扫描已授权范围"))
-                        .clicked();
+                        .clicked()
+                    {
+                        action = Action::Rebuild;
+                    }
                 });
                 ui.separator();
                 ui.label("反馈文件保存在本机，包含脱敏诊断及最近运行事件，可查看后自行分享。");
@@ -250,6 +265,9 @@ impl Pane {
                         .desired_width(f32::INFINITY)
                         .hint_text("输入需要排查的本地文件绝对路径"),
                 );
+                if std::mem::take(&mut self.focus_probe) {
+                    path.request_focus();
+                }
                 if path.changed() {
                     self.probe_result = None;
                 }
@@ -269,12 +287,18 @@ impl Pane {
                 if let Some(result) = &self.probe_result {
                     ui.label(result);
                 }
+                if ui
+                    .add_enabled(settings.is_some(), egui::Button::new("搜索范围与设置"))
+                    .clicked()
+                {
+                    action = Action::Configure;
+                }
             });
         self.open = open;
         if let Some(task) = task {
             self.start(ctx, dir, task);
         }
-        rebuild
+        action
     }
 }
 

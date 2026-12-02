@@ -25,6 +25,7 @@ mod desktop;
 #[cfg(target_os = "linux")]
 mod desktop_linux;
 mod diagnostics;
+mod onboarding;
 mod runtime_log;
 mod scope_estimate;
 mod utility;
@@ -38,6 +39,7 @@ const BACKGROUND: Color32 = Color32::from_rgb(246, 248, 246);
 const ERROR: Color32 = Color32::from_rgb(164, 48, 48);
 const PAGE_SIZE: usize = 200;
 const QUICK_PAGE_SIZE: usize = 8;
+const SEARCH_TIMEOUT: &str = "本次文件名查询超时，可增加关键词后重试。";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DesktopMode {
@@ -330,18 +332,14 @@ impl Drop for EstimateTask {
     }
 }
 impl Wizard {
-    fn new(settings: &Settings, welcome: bool) -> Self {
+    fn new(settings: &Settings) -> Self {
         let roots: Vec<EditableScope> = settings.roots.iter().map(EditableScope::from).collect();
         let (global_policy, global_custom, global_smart_excludes) = roots
             .first()
             .map(|first| (first.policy, first.custom.clone(), first.smart_excludes))
             .unwrap_or((TypePolicy::All, String::new(), true));
         Self {
-            stage: if welcome {
-                WizardStage::Welcome
-            } else {
-                WizardStage::Scope
-            },
+            stage: WizardStage::Scope,
             roots,
             draft_path: String::new(),
             global_policy,
@@ -446,7 +444,22 @@ struct Loaded {
     persisted: bool,
     index: Option<Arc<Index>>,
     notice: Option<String>,
-    offer_setup: bool,
+    body: BodyIndex,
+}
+
+#[derive(Clone, Copy, Default)]
+struct BodyIndex {
+    available: bool,
+    partial: bool,
+}
+
+impl BodyIndex {
+    fn read(profile: &Path, available: bool) -> Self {
+        Self {
+            available,
+            partial: xs_content::coverage(profile).is_some_and(|coverage| !coverage.complete),
+        }
+    }
 }
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct ScanSummary {
@@ -504,7 +517,7 @@ enum Message {
     },
     Activity(std::result::Result<activity::Activity, String>),
     ExternalChange,
-    BodyPublished(bool),
+    BodyPublished(BodyIndex),
     Progress {
         request: u64,
         progress: ScanProgress,
@@ -633,6 +646,7 @@ struct App {
     notice: Option<String>,
     error: Option<String>,
     show_help: bool,
+    guide: onboarding::Guide,
     started: Instant,
     smoke_test: bool,
     smoke_exit_requested: bool,
@@ -665,7 +679,7 @@ struct App {
     smoke_body: bool,
     quick_recent_selection: Option<usize>,
     show_content_settings: bool,
-    body_available: bool,
+    body_index: BodyIndex,
     host_manages_body: bool,
     content: content::Pane,
     close_after_content: bool,
@@ -701,7 +715,11 @@ fn monitor_profile(dir: PathBuf, stop: Arc<AtomicBool>, tx: Sender<Message>, ctx
             let current_body = xs_content::index_revision(&dir);
             if current_body != body {
                 body = current_body;
-                send(&tx, &ctx, Message::BodyPublished(body.is_some()));
+                send(
+                    &tx,
+                    &ctx,
+                    Message::BodyPublished(BodyIndex::read(&dir, body.is_some())),
+                );
             }
             if current != previous {
                 previous = current;
@@ -762,7 +780,7 @@ fn run_scan(
     .map_err(|error| format!("{error:#}"))
 }
 
-fn load_state(dir: &Path, offer_setup: bool) -> Result<Loaded> {
+fn load_state(dir: &Path) -> Result<Loaded> {
     xs_platform::validate_local_path(dir, true)?;
     let path = operations::settings_path(dir);
     xs_platform::validate_local_path(&path, true)?;
@@ -771,28 +789,12 @@ fn load_state(dir: &Path, offer_setup: bool) -> Result<Loaded> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(e.into()),
     };
-    let mut settings = if persisted {
+    let settings = if persisted {
         operations::load_settings(dir)?
     } else {
         Settings::default()
     };
-    let offer_setup = offer_setup && settings.should_remind();
     let mut notice = None;
-    let mut persisted = persisted;
-    if offer_setup {
-        let mut offered = settings.clone();
-        offered.record_reminder();
-        match operations::save_settings(dir, &offered) {
-            Ok(commit) => {
-                settings = operations::load_settings(dir)?;
-                persisted = true;
-                notice = commit
-                    .warning()
-                    .map(|warning| format!("提醒次数已保存；落盘持久性未确认：{warning}"));
-            }
-            Err(e) => notice = Some(format!("无法保存向导提醒次数：{e}")),
-        }
-    }
     let store = xs_core::persistence::Store::open(dir.join("index"))?;
     let index = if store.has_snapshot()? {
         match operations::load_index(dir) {
@@ -810,7 +812,7 @@ fn load_state(dir: &Path, offer_setup: bool) -> Result<Loaded> {
         persisted,
         index,
         notice,
-        offer_setup,
+        body: BodyIndex::read(dir, xs_content::index_revision(dir).is_some()),
     })
 }
 
@@ -1073,6 +1075,7 @@ impl App {
             notice: None,
             error: None,
             show_help: false,
+            guide: onboarding::Guide::default(),
             started: Instant::now(),
             smoke_test: args.smoke_test,
             smoke_exit_requested: false,
@@ -1105,7 +1108,7 @@ impl App {
             smoke_body: args.content && args.smoke_test,
             quick_recent_selection: None,
             show_content_settings: false,
-            body_available: false,
+            body_index: BodyIndex::default(),
             host_manages_body: cfg!(windows) && args.mode == DesktopMode::Renderer,
             content: content::Pane::default(),
             close_after_content: false,
@@ -1118,7 +1121,7 @@ impl App {
         };
         app.emit_desktop(&RendererMessage::Ready);
         app.activity_job(&cc.egui_ctx, None);
-        app.reload(&cc.egui_ctx, app.view == View::Main);
+        app.reload(&cc.egui_ctx);
         app
     }
 
@@ -1486,7 +1489,7 @@ impl App {
                 }
         });
     }
-    fn reload(&mut self, ctx: &egui::Context, offer_setup: bool) {
+    fn reload(&mut self, ctx: &egui::Context) {
         self.cancel_query();
         self.gate.invalidate_index();
         self.content.clear_search();
@@ -1506,7 +1509,7 @@ impl App {
                 &ctx,
                 Message::Loaded {
                     request,
-                    result: load_state(&dir, offer_setup).map_err(|e| format!("{e:#}")),
+                    result: load_state(&dir).map_err(|e| format!("{e:#}")),
                 },
             )
         });
@@ -1795,9 +1798,9 @@ impl App {
                         Err(error) => self.error = Some(format!("无法更新搜索历史或书签：{error}")),
                     }
                 }
-                Message::ExternalChange => self.reload(ctx, false),
-                Message::BodyPublished(available) => {
-                    self.body_available = available;
+                Message::ExternalChange => self.reload(ctx),
+                Message::BodyPublished(status) => {
+                    self.body_index = status;
                     if !self.loading {
                         self.run_body_search(ctx);
                     }
@@ -1833,11 +1836,7 @@ impl App {
                                 self.notice = loaded.notice;
                             }
                             self.error = None;
-                            if loaded.offer_setup {
-                                self.start_wizard(ctx, true);
-                            }
-                            self.body_available =
-                                xs_content::index_revision(&self.data_dir).is_some();
+                            self.body_index = loaded.body;
                             self.schedule_search(true);
                         }
                         Err(e) => {
@@ -1906,7 +1905,7 @@ impl App {
                     }
                     match result {
                         Ok(summary) if summary.published && summary.coverage_complete => {
-                            self.reload(ctx, false);
+                            self.reload(ctx);
                             let message = format!(
                                 "{}：{} 项，耗时 {:.1} 秒，按策略跳过 {} 项。{}",
                                 if summary.targeted {
@@ -1927,7 +1926,7 @@ impl App {
                             });
                         }
                         Ok(summary) if summary.published => {
-                            self.reload(ctx, false);
+                            self.reload(ctx);
                             self.notice = Some(format!(
                                 "{}，已发布的 {} 项仍可搜索，收录范围尚未覆盖完整。{}",
                                 if summary.cancelled {
@@ -2055,11 +2054,28 @@ impl App {
         if self.saving || self.scan_cancel.is_some() {
             return;
         }
-        self.start_wizard(ctx, false);
+        self.start_wizard(ctx);
     }
-    fn start_wizard(&mut self, ctx: &egui::Context, welcome: bool) {
+
+    fn setup_recommended(&mut self, ctx: &egui::Context) {
+        if self.saving || self.scan_cancel.is_some() {
+            return;
+        }
+        self.start_wizard(ctx);
+        if let Some(wizard) = self.wizard.as_mut() {
+            if wizard.roots.is_empty() {
+                wizard.roots = recommended_scopes();
+            }
+            if wizard.roots.is_empty() {
+                wizard.error = Some("没有可用的常用目录，请添加一个本地文件夹。".into());
+            } else {
+                wizard.stage = WizardStage::Review;
+            }
+        }
+    }
+    fn start_wizard(&mut self, ctx: &egui::Context) {
         if let Some(settings) = &self.settings {
-            self.wizard = Some(Wizard::new(settings, welcome));
+            self.wizard = Some(Wizard::new(settings));
             if !self.smoke_test {
                 let tx = self.tx.clone();
                 let ctx = ctx.clone();
@@ -2153,7 +2169,7 @@ impl App {
                             .on_hover_text("加载其他窗口或命令行已保存的配置与索引")
                             .clicked()
                         {
-                            self.reload(ctx, false);
+                            self.reload(ctx);
                         }
                         ui.label(RichText::new("数据目录").small().color(MUTED))
                             .on_hover_text(self.data_dir.display().to_string());
@@ -2237,50 +2253,57 @@ impl App {
                 {
                     self.scan(ctx);
                 }
-                if self
-                    .settings
-                    .as_ref()
-                    .is_some_and(|settings| settings.mode == SpeedMode::Standard)
-                    && !roots.is_empty()
-                {
-                    let mut chosen = None;
-                    ui.add_enabled_ui(
-                        self.scan_cancel.is_none() && !self.loading && !self.saving,
-                        |ui| {
-                            ui.menu_button("补扫单个目录", |ui| {
-                                for scope in &roots {
-                                    let path = Path::new(&scope.path);
-                                    let label = path
-                                        .file_name()
-                                        .and_then(|name| name.to_str())
-                                        .unwrap_or(&scope.path);
-                                    if ui
-                                        .button(shorten(label, 28))
-                                        .on_hover_text(&scope.path)
-                                        .clicked()
-                                    {
-                                        chosen = Some(path.to_path_buf());
-                                        ui.close();
-                                    }
-                                }
-                            });
-                        },
-                    );
-                    if let Some(root) = chosen {
-                        self.scan_scope(ctx, Some(root));
-                    }
-                }
+                self.targeted_scan_menu(ui, ctx, "补扫单个目录");
                 ui.add_space(15.0);
                 ui.separator();
                 ui.add_space(10.0);
                 if ui.small_button("搜索语法").clicked() {
                     self.show_help = !self.show_help;
                 }
+                if ui.small_button("快速上手").clicked() {
+                    self.guide.reopen();
+                }
                 if ui.small_button("搜索历史与书签").clicked() {
                     self.show_activity = true;
                     self.activity_job(ctx, None);
                 }
             });
+    }
+
+    fn targeted_scan_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, label: &str) {
+        let Some(settings) = self
+            .settings
+            .as_ref()
+            .filter(|settings| settings.mode == SpeedMode::Standard && !settings.roots.is_empty())
+        else {
+            return;
+        };
+        let mut chosen = None;
+        ui.add_enabled_ui(
+            self.scan_cancel.is_none() && !self.loading && !self.saving,
+            |ui| {
+                ui.menu_button(label, |ui| {
+                    for scope in &settings.roots {
+                        let path = Path::new(&scope.path);
+                        let label = path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or(&scope.path);
+                        if ui
+                            .button(shorten(label, 28))
+                            .on_hover_text(&scope.path)
+                            .clicked()
+                        {
+                            chosen = Some(path.to_path_buf());
+                            ui.close();
+                        }
+                    }
+                });
+            },
+        );
+        if let Some(root) = chosen {
+            self.scan_scope(ctx, Some(root));
+        }
     }
     fn content_settings(&mut self, ctx: &egui::Context) {
         if !self.show_content_settings {
@@ -2308,18 +2331,15 @@ impl App {
         if self.ime_composing {
             return;
         }
-        let (query, extension) = split_extension_hint(self.query.trim());
-        // 显式字段、通配符和布尔表达式保留文件名查询语义。
-        if self.external_only()
-            || self.filter == Filter::Folders
-            || query.is_empty()
-            || query.starts_with(['!', '-'])
-            || query.contains([':', '：', '/', '\\', '*', '?', '|', '<', '>', '"'])
-            || !self.body_available
-        {
+        if !self.can_search_body() {
             self.content.clear_search();
             return;
         }
+        if !self.body_index.available {
+            self.content.clear_search();
+            return;
+        }
+        let (query, extension) = split_extension_hint(self.query.trim());
         if let Some(settings) = self.settings.as_ref().filter(|s| s.content_enabled) {
             let mut filter = self.filter.body_extensions();
             if let Some(extension) = extension {
@@ -2345,19 +2365,34 @@ impl App {
         }
     }
 
+    fn can_search_body(&self) -> bool {
+        let query = self.query.trim();
+        // 显式字段、通配符和布尔表达式保留文件名查询语义。
+        !self.external_only()
+            && self.filter != Filter::Folders
+            && !query.is_empty()
+            && !query.starts_with(['!', '-'])
+            && !query.contains([':', '：', '/', '\\', '*', '?', '|', '<', '>', '"'])
+    }
+
     fn show_body_results(&mut self, ui: &mut egui::Ui, quick: bool) -> bool {
-        if !self.body_available
-            && !self.query.trim().is_empty()
-            && self
-                .settings
-                .as_ref()
-                .is_some_and(|s| s.content_enabled && s.content_follows_roots)
-        {
-            ui.label(
-                RichText::new("正文正在后台收录，文件名可先搜索")
-                    .small()
-                    .color(MUTED),
-            );
+        if self.can_search_body() {
+            let status = match &self.settings {
+                Some(settings) if !settings.content_enabled => Some("正文收录已关闭"),
+                Some(settings) if settings.content_roots.is_empty() => Some("尚未设置正文收录范围"),
+                Some(settings)
+                    if !self.body_index.available
+                        && (settings.content_follows_roots || self.content.building()) =>
+                {
+                    Some("正文正在收录，文件名可先搜索")
+                }
+                Some(_) if !self.body_index.available => Some("正文索引尚未建立"),
+                Some(_) if self.body_index.partial => Some("正文仅覆盖已收录部分"),
+                _ => None,
+            };
+            if let Some(status) = status {
+                ui.label(RichText::new(status).small().color(MUTED));
+            }
         }
         if let Some(path) = self.content.combined_results(ui, &self.data_dir, quick) {
             self.open_body_result(&path, ui.ctx());
@@ -2430,6 +2465,7 @@ impl App {
         }
         let mut open = false;
         let mut show_main = false;
+        let mut diagnose = false;
         let mut open_recent = None;
         let mut recent = Vec::new();
         if self.query.trim().is_empty() {
@@ -2610,6 +2646,11 @@ impl App {
                 let body_hits = self.show_body_results(ui, true);
                 if let Some(error) = self.search_error.as_ref().or(self.error.as_ref()) {
                     ui.colored_label(ERROR, format!("操作未完成：{error}"));
+                    if self.search_error.as_deref() == Some(SEARCH_TIMEOUT)
+                        && ui.button("重试搜索").clicked()
+                    {
+                        self.schedule_search(true);
+                    }
                 } else if external_only {
                     if app_hits.is_empty() && connector_hits.is_empty() {
                         empty_state(
@@ -2678,19 +2719,34 @@ impl App {
                         });
                     }
                 } else if self.index.is_none() && !body_hits {
-                    empty_state(ui, "还没有可用索引", "在主窗口设置范围并扫描文件。", false);
+                    if self.scan_cancel.is_some() {
+                        empty_state(
+                            ui,
+                            "首次扫描进行中",
+                            "首批可搜索文件发布后会自动显示。",
+                            true,
+                        );
+                    } else {
+                        empty_state(ui, "还没有可用索引", "在主窗口设置范围并扫描文件。", false);
+                        diagnose = ui.button("在主窗口排查").clicked();
+                    }
                 } else if self.query.trim().is_empty() {
                     empty_state(ui, "搜索本地文件", "输入文件名或记得的一段正文。", false);
                 } else if let Some(results) = &self.results {
                     if results.results.is_empty() && body_hits {
                         // 正文命中已经在同一个快捷窗口内显示。
                     } else if results.results.is_empty() {
-                        let title = if results.complete {
-                            "没有匹配的文件"
-                        } else {
-                            "查询尚未完成"
-                        };
-                        empty_state(ui, title, "可以缩短关键词或在主窗口继续查看。", false);
+                        let (title, detail) = filename_empty_status(
+                            results.complete,
+                            results.coverage_complete,
+                            self.scan_cancel.is_some(),
+                        );
+                        empty_state(ui, title, detail, self.scan_cancel.is_some());
+                        if self.filter != Filter::All && ui.small_button("清除分类").clicked() {
+                            self.filter = Filter::All;
+                            self.schedule_search(true);
+                        }
+                        diagnose = ui.button("在主窗口排查").clicked();
                     } else {
                         let mut selected = self.selected;
                         egui::ScrollArea::vertical()
@@ -2797,7 +2853,13 @@ impl App {
                 }
             }
         }
-        if show_main {
+        if diagnose {
+            let filter = self.filter;
+            self.switch_view(ctx, View::Main, Some(self.query.clone()));
+            self.filter = filter;
+            self.schedule_search(true);
+            self.diagnostics.open_probe(ctx, &self.data_dir);
+        } else if show_main {
             self.switch_view(ctx, View::Main, Some(self.query.clone()));
         } else if let Some(row) = launch_app_row {
             if !changed {
@@ -2929,7 +2991,11 @@ impl App {
                 });
             }
             if !self.cjk_font { ui.colored_label(ERROR, "缺少中文字体。请修复安装，或通过 --font 指定本地字体。"); }
-            if let Some(error) = self.search_error.clone() { ui.add_space(10.0); ui.colored_label(ERROR, format!("搜索未完成：{error}")); }
+            if let Some(error) = self.search_error.clone() {
+                ui.add_space(10.0);
+                ui.colored_label(ERROR, format!("搜索未完成：{error}"));
+                if error == SEARCH_TIMEOUT && ui.button("重试搜索").clicked() { self.schedule_search(true); }
+            }
             if let Some(error) = self.error.clone() {
                 ui.add_space(12.0);
                 egui::Frame::new().fill(Color32::from_rgb(255, 244, 243)).corner_radius(8).inner_margin(10).show(ui, |ui| {
@@ -2978,25 +3044,38 @@ impl App {
             else if self.loading { empty_state(ui, "正在加载索引", "索引加载在后台进行。", true); }
             else if self.index.is_none() && !body_hits {
                 let configured = self.settings.as_ref().is_some_and(|s|!s.roots.is_empty());
-                empty_state(ui, if configured { "准备建立你的搜索索引" } else { "先选择你想搜索的目录" }, if configured { "首批收录提交后即可搜索，后续范围会继续扫描。" } else { "明确选择本地范围，文件信息保存在本机。" }, self.scan_cancel.is_some());
-                ui.vertical_centered(|ui| { if ui.add_enabled(self.settings.is_some() && self.scan_cancel.is_none(), primary(if configured { "开始扫描" } else { "设置搜索范围" })).clicked() { if configured { self.scan(ctx) } else { self.setup(ctx) } } });
+                if self.scan_cancel.is_some() {
+                    empty_state(ui, "首次扫描进行中", "首批可搜索文件发布后会自动显示。", true);
+                } else {
+                    empty_state(ui, if configured { "准备建立你的搜索索引" } else { "先选择你想搜索的目录" },
+                        if configured { "开始扫描后，首批结果发布即可搜索。" } else { "选择需要收录的本地目录。" }, false);
+                    ui.vertical_centered(|ui| {
+                        if ui.add_enabled(self.settings.is_some(), primary(if configured { "开始扫描" } else { "设置搜索范围" })).clicked() {
+                            if configured { self.scan(ctx) } else { self.setup_recommended(ctx) }
+                        }
+                    });
+                }
             } else if let Some(result) = &self.results {
                 if result.results.is_empty() && body_hits {
                     // 保留正文结果，省略文件名空状态。
                 } else if result.results.is_empty() {
                     let complete = result.complete;
                     let covered = result.coverage_complete;
-                    let (title, description) = if !covered {
-                        ("已收录部分暂无匹配", "当前索引尚未覆盖全部收录范围。可补扫需要的目录，再用原关键词搜索。")
-                    } else if complete {
-                        ("没有匹配的文件", "试试更短的关键词，或检查搜索范围与类型。")
-                    } else {
-                        ("查询尚未完成", "当前查询未得出完整结果。可延长查询时间或缩小条件。")
-                    };
-                    empty_state(ui, title, description, false);
+                    let (title, description) = filename_empty_status(complete, covered, self.scan_cancel.is_some());
+                    empty_state(ui, title, description, self.scan_cancel.is_some());
                     ui.vertical_centered(|ui| {
                         if covered && !complete && self.budget_ms < 60_000 && ui.button("延长查询时间").clicked() { self.budget_ms = (self.budget_ms * 4).min(60_000); self.run_search(ctx); }
                         if self.offset > 0 && ui.button("返回第一页").clicked() { self.offset = 0; self.run_search(ctx); }
+                        if self.filter != Filter::All && ui.button("清除分类").clicked() {
+                            self.filter = Filter::All;
+                            self.schedule_search(true);
+                        }
+                        if !covered && self.scan_cancel.is_none() {
+                            self.targeted_scan_menu(ui, ctx, "补扫指定目录");
+                        }
+                        if ui.button("为什么搜不到").clicked() {
+                            self.diagnostics.open_probe(ctx, &self.data_dir);
+                        }
                     });
                 } else { self.results_workspace(ui, ctx); }
             } else if self.searching { empty_state(ui, "正在搜索", "输入新关键词可立即取消旧查询。", true); }
@@ -3593,15 +3672,17 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_width(width);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(match wizard.stage { WizardStage::Welcome => "欢迎使用寻枢", WizardStage::Scope => "选择搜索范围", WizardStage::Review => "确认并建立索引" }).size(24.0).strong().color(INK));
+                    ui.label(RichText::new(match wizard.stage { WizardStage::Welcome => "收录方式", WizardStage::Scope => "选择搜索范围", WizardStage::Review => "确认并建立索引" }).size(24.0).strong().color(INK));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { if ui.add_enabled(!self.saving, egui::Button::new("关闭").small()).clicked() { defer = true; } });
                 });
                 ui.add_space(8.0);
                 ui.label(RichText::new("1  开始使用     /     2  范围与类型     /     3  确认扫描").small().color(MUTED));
                 ui.add_space(18.0);
-                ui.add_enabled_ui(!self.saving, |ui| match wizard.stage {
+                egui::ScrollArea::vertical().id_salt("scope_setup_body")
+                    .max_height((ctx.content_rect().height() - 220.0).max(140.0))
+                    .show(ui, |ui| ui.add_enabled_ui(!self.saving, |ui| match wizard.stage {
                     WizardStage::Welcome => {
-                        ui.label("选择需要检索的本地磁盘与文件类型。确认后仅建立文件名与元数据索引，正文与 AI 检索默认关闭。");
+                        ui.label("选择要纳入搜索的本地目录。稍后可以修改范围或文件类型。");
                         ui.add_space(16.0);
                         egui::Frame::new().fill(SOFT).corner_radius(10).inner_margin(16).show(ui, |ui| {
                             ui.label(RichText::new("选择磁盘与文件类型（推荐）").strong().color(ACCENT));
@@ -3610,12 +3691,7 @@ impl App {
                             ui.horizontal_wrapped(|ui| {
                                 if ui.add(primary("选择磁盘与文件类型")).clicked() {
                                     if wizard.roots.is_empty() {
-                                        wizard.roots = xs_platform::suggested_roots().iter()
-                                            .filter(|scope| {
-                                                let path = Path::new(&scope.path);
-                                                xs_platform::validate_local_path(path, false).is_ok()
-                                                    && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
-                                            }).map(EditableScope::from).collect();
+                                        wizard.roots = recommended_scopes();
                                     }
                                     wizard.stage = WizardStage::Scope;
                                     wizard.error = None;
@@ -3632,12 +3708,7 @@ impl App {
                                     wizard.error = None;
                                 }
                                 if ui.button("一键使用常用目录直达确认").clicked() {
-                                    wizard.roots = xs_platform::suggested_roots().iter()
-                                        .filter(|scope| {
-                                            let path = Path::new(&scope.path);
-                                            xs_platform::validate_local_path(path, false).is_ok()
-                                                && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
-                                        }).map(EditableScope::from).collect();
+                                    wizard.roots = recommended_scopes();
                                     if wizard.roots.is_empty() {
                                         wizard.stage = WizardStage::Scope;
                                         wizard.error = Some("没有可用的推荐目录，请在下方勾选本地磁盘或添加目录。".into());
@@ -3762,7 +3833,7 @@ impl App {
                         });
                         if let Some(n) = remove { wizard.roots.remove(n); }
                         ui.add_space(8.0); ui.label(RichText::new("标准扫描 · 显式目录遍历").strong());
-                        ui.label(RichText::new("此处只设置文件名收录范围。正文范围、图片识别和语义检索可在主窗口的正文页单独设置。").small().color(MUTED));
+                        ui.label(RichText::new("可在主窗口的「正文收录」中调整正文范围、图片识别和语义检索。").small().color(MUTED));
                     }
                     WizardStage::Review => {
                         ui.label(RichText::new(format!("将收录 {} 个明确选择的目录", wizard.roots.len())).strong()); ui.add_space(12.0);
@@ -3776,6 +3847,9 @@ impl App {
                         });
                         ui.add_space(12.0);
                         ui.label("确认后开始标准扫描。空库首扫会分批发布结果，并标明未完成的覆盖范围。取消已有完整索引的重扫会保留上次完整代次。改变收录范围后，旧授权立即失效。");
+                        if self.settings.as_ref().is_some_and(|s| s.setup_state != SetupState::Completed && !s.content_enabled && s.content_roots.is_empty()) {
+                            ui.label("首次确认后，正文在后台收录这些目录。图片文字识别和语义检索可单独启用。");
+                        }
                         ui.horizontal(|ui| {
                             if matches!(wizard.estimate, Some(WizardEstimate::Running(_))) {
                                 ui.spinner();
@@ -3800,7 +3874,7 @@ impl App {
                         ui.add_space(10.0);
                         ui.label(RichText::new(format!("配置与索引保存到：{}", self.data_dir.display())).small().color(MUTED));
                     }
-                });
+                }));
                 if let Some(error) = &wizard.error { ui.add_space(10.0); egui::ScrollArea::vertical().max_height(95.0).id_salt("wizard_error").show(ui, |ui| { ui.colored_label(ERROR, error); }); }
                 ui.add_space(20.0); ui.separator(); ui.add_space(12.0);
                 ui.horizontal(|ui| {
@@ -3815,7 +3889,7 @@ impl App {
                                 if ui.button("上一步").clicked() { wizard.stage = WizardStage::Welcome; }
                             }
                             WizardStage::Review => { if ui.add(primary("保存并开始扫描")).clicked() { apply = true; }
- if ui.button("返回修改").clicked() { wizard.stage = WizardStage::Scope; } }
+ if ui.button("高级设置").clicked() { wizard.stage = WizardStage::Scope; } }
                             WizardStage::Welcome => {}
                         } }
                     });
@@ -3870,7 +3944,7 @@ impl eframe::App for App {
         {
             self.cancel_query();
             self.gate.next();
-            self.search_error = Some("本次文件名查询超时，可增加关键词后重试。".into());
+            self.search_error = Some(SEARCH_TIMEOUT.into());
             runtime_log::event(runtime_log::Event::SearchTimeout, [0; 3]);
         }
         #[cfg(target_os = "linux")]
@@ -3917,6 +3991,20 @@ impl eframe::App for App {
         }
         match self.view {
             View::Main => {
+                let configured = self.settings.as_ref().is_some_and(|s| !s.roots.is_empty());
+                let foreground = ctx.input(|input| {
+                    input.viewport().focused != Some(false)
+                        && input.viewport().minimized != Some(true)
+                });
+                if foreground
+                    && !self.smoke_test
+                    && self.settings.is_some()
+                    && self.wizard.is_none()
+                    && self.guide.auto_offer(ctx, &self.data_dir)
+                {
+                    self.notice =
+                        Some("未能记住快速上手的展示状态，请检查本机数据目录的写入权限。".into());
+                }
                 self.header(ctx);
                 self.footer(ctx);
                 self.search_bar(ctx, ime_active, ime_committed);
@@ -3932,8 +4020,9 @@ impl eframe::App for App {
                     && !self.saving
                     && self.scan_cancel.is_none()
                     && self.wizard.is_none()
+                    && !self.guide.is_open()
                     && self.settings.as_ref().is_some_and(|s| !s.roots.is_empty());
-                if self.diagnostics.show(
+                match self.diagnostics.show(
                     ctx,
                     &self.data_dir,
                     self.settings.as_ref(),
@@ -3941,7 +4030,20 @@ impl eframe::App for App {
                     self.scan_progress.as_ref(),
                     can_rebuild,
                 ) {
-                    self.scan(ctx);
+                    diagnostics::Action::Rebuild => self.scan(ctx),
+                    diagnostics::Action::Configure => self.setup(ctx),
+                    diagnostics::Action::None => {}
+                }
+                if self.wizard.is_none() {
+                    match self.guide.show(
+                        ctx,
+                        configured,
+                        cfg!(windows) && self.desktop_commands.is_some(),
+                    ) {
+                        onboarding::Action::ChooseFolders => self.setup_recommended(ctx),
+                        onboarding::Action::FocusSearch => self.focus_query = true,
+                        onboarding::Action::None => {}
+                    }
                 }
             }
             View::Quick => self.quick_panel(ctx, ime_active, ime_committed),
@@ -4036,6 +4138,18 @@ impl Drop for App {
             cancel.store(true, Ordering::Relaxed);
         }
     }
+}
+
+fn recommended_scopes() -> Vec<EditableScope> {
+    xs_platform::suggested_roots()
+        .iter()
+        .filter(|scope| {
+            let path = Path::new(&scope.path);
+            xs_platform::validate_local_path(path, false).is_ok()
+                && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+        })
+        .map(EditableScope::from)
+        .collect()
 }
 
 fn needs_defer_on_close(settings: Option<&Settings>, wizard_open: bool) -> bool {
@@ -4169,6 +4283,28 @@ fn magnifier(ui: &mut egui::Ui, size: f32, color: Color32) {
         stroke,
     );
 }
+fn filename_empty_status(
+    complete: bool,
+    covered: bool,
+    scanning: bool,
+) -> (&'static str, &'static str) {
+    if scanning {
+        (
+            "扫描仍在进行",
+            "可继续搜索已收录的文件，后续结果会自动补充。",
+        )
+    } else if !covered {
+        (
+            "已收录部分暂无匹配",
+            "索引尚未覆盖全部范围。可以补扫需要的目录。",
+        )
+    } else if !complete {
+        ("查询尚未完成", "可以延长查询时间或缩小条件。")
+    } else {
+        ("没有匹配的文件名", "试试更短的关键词，或排查文件路径。")
+    }
+}
+
 fn empty_state(ui: &mut egui::Ui, title: &str, detail: &str, spinner: bool) {
     ui.add_space(45.0);
     ui.vertical_centered(|ui| {
@@ -4769,6 +4905,20 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn empty_results_prioritize_scanning_and_incomplete_coverage() {
+        assert_eq!(filename_empty_status(true, true, true).0, "扫描仍在进行");
+        assert_eq!(
+            filename_empty_status(true, false, false).0,
+            "已收录部分暂无匹配"
+        );
+        assert_eq!(filename_empty_status(false, true, false).0, "查询尚未完成");
+        assert_eq!(
+            filename_empty_status(true, true, false).0,
+            "没有匹配的文件名"
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn drag_refuses_outdated_generations_and_replaced_files() {
@@ -4964,7 +5114,7 @@ mod tests {
         let archives = TypePolicy::Archives.extensions("").unwrap().unwrap();
         assert!(archives.contains(&"zip".to_owned()));
         assert!(archives.contains(&"7z".to_owned()));
-        let mut wizard = Wizard::new(&Settings::default(), false);
+        let mut wizard = Wizard::new(&Settings::default());
         wizard.global_policy = TypePolicy::Documents;
         wizard.toggle_volume("/synthetic/disk_d", true);
         assert!(wizard.has_root("/synthetic/disk_d"));
