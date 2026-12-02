@@ -13,6 +13,15 @@ const LIBRARY: &str = "onnxruntime.dll";
 #[cfg(not(windows))]
 const LIBRARY: &str = "libonnxruntime.so";
 
+const RESOURCE_FILES: [&str; 6] = [
+    LIBRARY,
+    "bge.onnx",
+    "bge-tokenizer.json",
+    "ppocr-det.onnx",
+    "ppocr-rec.onnx",
+    "ppocr-dictionary.txt",
+];
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
@@ -32,9 +41,15 @@ struct DigestEntry {
 pub struct Assets {
     root: PathBuf,
     embedding_fingerprint: String,
+    checksums: BTreeMap<String, String>,
 }
 
 impl Assets {
+    /// 独立离线包仅能补充这些已登记的发布资源。
+    pub fn bundle_files() -> impl Iterator<Item = &'static str> {
+        std::iter::once("inference.json").chain(RESOURCE_FILES)
+    }
+
     /// 普通运行只接受当前安装程序旁的固定资源目录。
     pub fn installed() -> Result<Self> {
         let exe = std::env::current_exe()?;
@@ -50,19 +65,12 @@ impl Assets {
         ensure!(bytes.len() <= 65536, "内置模型清单过大，请修复安装");
         let manifest: Manifest =
             serde_json::from_slice(&bytes).context("内置模型清单损坏，请修复安装")?;
-        let required = [
-            LIBRARY,
-            "bge.onnx",
-            "bge-tokenizer.json",
-            "ppocr-det.onnx",
-            "ppocr-rec.onnx",
-            "ppocr-dictionary.txt",
-        ];
         ensure!(
-            manifest.schema == 1 && manifest.files.len() == required.len(),
+            manifest.schema == 1 && manifest.files.len() == RESOURCE_FILES.len(),
             "内置模型清单版本或资源集合无效"
         );
-        for name in required {
+        let mut checksums = BTreeMap::new();
+        for name in RESOURCE_FILES {
             let record = manifest
                 .files
                 .get(name)
@@ -80,11 +88,12 @@ impl Assets {
                 "内置资源长度异常：{name}，请修复安装"
             );
             let mut hash = Sha256::new();
-            std::io::copy(&mut file, &mut hash)?;
+            let count = std::io::copy(&mut (&mut file).take(record.bytes + 1), &mut hash)?;
             ensure!(
-                format!("{:x}", hash.finalize()) == record.sha256,
+                count == record.bytes && format!("{:x}", hash.finalize()) == record.sha256,
                 "内置资源摘要异常：{name}，请修复安装"
             );
+            checksums.insert(name.to_owned(), record.sha256.clone());
         }
         let embedding_fingerprint = format!(
             "{}:{}",
@@ -93,7 +102,13 @@ impl Assets {
         Ok(Self {
             root: root.to_owned(),
             embedding_fingerprint,
+            checksums,
         })
+    }
+
+    /// 仅返回已逐文件验证的公开资源名称与内容摘要。
+    pub fn checksums(&self) -> &BTreeMap<String, String> {
+        &self.checksums
     }
 
     pub fn embedding_fingerprint(&self) -> &str {

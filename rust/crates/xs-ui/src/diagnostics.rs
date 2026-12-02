@@ -325,7 +325,34 @@ fn show_report(ui: &mut egui::Ui, snapshot: &Snapshot, current_generation: Optio
     let report = &snapshot.report;
     let index = &report["index"];
     let settings = &report["settings"];
-    ui.label(format!("寻枢 {} · 离线", env!("CARGO_PKG_VERSION")));
+    ui.label(format!("寻枢 {}", env!("CARGO_PKG_VERSION")));
+    ui.label(egui::RichText::new("纯本地零联网自检").strong());
+    let offline = &report["offline"];
+    let verified = offline["outbound"] == "blocked";
+    ui.label(match (offline["mechanism"].as_str(), verified) {
+        (Some("windows_firewall"), true) => "出站阻断已核验 · Windows 防火墙",
+        (Some("linux_seccomp"), true) => "出站阻断已核验 · Linux 内核过滤器",
+        _ => "出站阻断未核验",
+    });
+    if offline["ip_listener"] == "not_configured" && offline["mcp_transport"] == "stdio" {
+        ui.label("应用未配置 IP 监听端口 · MCP 使用标准输入输出");
+    }
+    if let Some(checksums) = offline["model_resources"]["sha256"].as_object() {
+        ui.collapsing("本地模型资源已校验 · SHA-256", |ui| {
+            for (name, digest) in checksums {
+                ui.label(name);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(digest.as_str().unwrap_or_default()).monospace(),
+                    )
+                    .wrap(),
+                );
+            }
+        });
+    } else {
+        ui.label("模型资源未通过校验或未安装");
+    }
+    ui.separator();
     for (name, value) in [
         ("设置", &settings["state"]),
         ("数据目录", &report["disk"]["data_directory"]),

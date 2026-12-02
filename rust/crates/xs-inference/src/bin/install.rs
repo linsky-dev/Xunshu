@@ -12,6 +12,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[path = "install/models.rs"]
+mod models;
 
 const MANIFEST: &str = "release.json";
 const POINTER: &str = "active.json";
@@ -37,6 +39,12 @@ enum Action {
         payload: PathBuf,
         #[arg(long)]
         sha256: String,
+        /// 从本地 ZIP 或 TAR.ZST 补充该版本的模型资源
+        #[arg(long, requires = "models_sha256")]
+        models: Option<PathBuf>,
+        /// 通过独立渠道获得的离线模型压缩包 SHA-256
+        #[arg(long, requires = "models", value_parser = models::parse_digest)]
+        models_sha256: Option<String>,
     },
     /// 校验并启用上一个安装版本
     Rollback,
@@ -225,12 +233,17 @@ fn checked_file(path: &Path, entry: &Entry, mut output: impl Write) -> Result<()
         "安装载荷长度不匹配：{}",
         path.display()
     );
-    let mut file = file.take(entry.bytes + 1);
+    checked_bytes(file, entry, &mut output)
+        .with_context(|| format!("安装载荷校验失败：{}", path.display()))
+}
+
+fn checked_bytes(input: impl Read, entry: &Entry, mut output: impl Write) -> Result<()> {
+    let mut input = input.take(entry.bytes + 1);
     let mut hash = Sha256::new();
     let mut bytes = [0_u8; 64 * 1024];
     let mut count = 0_u64;
     loop {
-        let n = file.read(&mut bytes)?;
+        let n = input.read(&mut bytes)?;
         if n == 0 {
             break;
         }
@@ -240,8 +253,7 @@ fn checked_file(path: &Path, entry: &Entry, mut output: impl Write) -> Result<()
     }
     ensure!(
         count == entry.bytes && hex(&hash.finalize()).eq_ignore_ascii_case(&entry.sha256),
-        "安装载荷内容摘要不匹配：{}",
-        path.display()
+        "安装载荷长度或 SHA-256 不匹配"
     );
     Ok(())
 }
@@ -678,7 +690,13 @@ fn compensate_failed_install(root: &Path, persisted: &mut State, version: &Versi
     save_state(root, persisted)
 }
 
-fn install(root: &Path, payload: &Path, expected: &str, state: &mut State) -> Result<()> {
+fn install(
+    root: &Path,
+    payload: &Path,
+    expected: &str,
+    mut models: Option<models::Bundle>,
+    state: &mut State,
+) -> Result<()> {
     let (manifest, raw) = manifest(payload, expected)?;
     let mut nonce = [0_u8; 8];
     getrandom::fill(&mut nonce).map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -710,7 +728,13 @@ fn install(root: &Path, payload: &Path, expected: &str, state: &mut State) -> Re
             xs_platform::atomic_write_local(&destination.join(MANIFEST), &raw, false)?.is_durable(),
             "安装清单持久化未确认"
         );
+        if let Some(bundle) = &mut models {
+            bundle.extract(&destination, &manifest)?;
+        }
         for (name, entry) in &manifest.files {
+            if models.is_some() && models::is_resource(name) {
+                continue;
+            }
             let source = payload.join(name);
             let target = destination.join(name);
             xs_platform::create_local_dir_all(target.parent().context("无效的载荷目录")?)?;
@@ -764,23 +788,6 @@ fn policy(_directory: &Path, _action: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
-fn system_powershell(script: &str) -> Result<Command> {
-    use std::os::windows::process::CommandExt;
-    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-
-    let system =
-        PathBuf::from(std::env::var_os("SystemRoot").context("无法定位 Windows 系统目录")?);
-    let mut command = Command::new(system.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
-    command.creation_flags(CREATE_NO_WINDOW).args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        script,
-    ]);
-    Ok(command)
-}
-
 #[cfg(not(windows))]
 fn verify_launch_policy(_directory: &Path) -> Result<()> {
     Ok(())
@@ -788,21 +795,7 @@ fn verify_launch_policy(_directory: &Path) -> Result<()> {
 
 #[cfg(windows)]
 fn verify_launch_policy(directory: &Path) -> Result<()> {
-    let paths: Vec<_> = PROGRAMS
-        .map(executable)
-        .into_iter()
-        .map(|name| directory.join(name))
-        .collect();
-    // CIM ActiveStore 需要管理员权限。启动全部检查通过普通用户可读的 Windows 防火墙 API 完成。
-    let output = system_powershell(include_str!("verify-launch-firewall.ps1"))?
-        .env("XUNSHU_LAUNCH_PROGRAMS", serde_json::to_string(&paths)?)
-        .output()?;
-    ensure!(
-        output.status.success(),
-        "寻枢启动前的离线规则校验未通过：{}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(())
+    xs_runtime::verify_windows_firewall(directory).context("寻枢启动前的离线规则校验未通过")
 }
 
 #[cfg(windows)]
@@ -834,7 +827,7 @@ $effective = Get-NetFirewallRule -PolicyStore ActiveStore -Name $name
 if ($effective.Action -ne 'Block' -or $effective.Direction -ne 'Outbound' -or $effective.Enabled -ne 'True' -or ($effective | Get-NetFirewallApplicationFilter).Program -ne $program) { throw '离线规则没有生效' }
 if (Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object Enabled -ne 'True') { throw '防火墙未对所有配置启用' }
 "#;
-        let result = system_powershell(script)?
+        let result = xs_runtime::system_powershell(script)?
             .env("XUNSHU_INSTALL_RULE", rule)
             .env("XUNSHU_INSTALL_PROGRAM", &program)
             .env("XUNSHU_INSTALL_ACTION", action)
@@ -909,6 +902,7 @@ fn remove_version(root: &Path, version: &Version) -> Result<()> {
 }
 
 fn run(args: Args) -> Result<()> {
+    xs_runtime::enforce_offline()?;
     let root = std::path::absolute(args.root)?;
     let lock_path = root.join("install.lock");
     // 普通用户从 Program Files 启动时只需读取已安装版本。
@@ -924,8 +918,23 @@ fn run(args: Args) -> Result<()> {
     };
     let mut state = read_state(&root)?;
     match args.command {
-        Action::Install { payload, sha256 } => {
-            install(&root, &std::path::absolute(payload)?, &sha256, &mut state)
+        Action::Install {
+            payload,
+            sha256,
+            models,
+            models_sha256,
+        } => {
+            let bundle = models
+                .zip(models_sha256)
+                .map(|(path, sha)| models::Bundle::open(&root, &std::path::absolute(path)?, &sha))
+                .transpose()?;
+            install(
+                &root,
+                &std::path::absolute(payload)?,
+                &sha256,
+                bundle,
+                &mut state,
+            )
         }
         Action::Rollback => {
             let previous = state.previous.clone().context("没有可回退的安装版本")?;

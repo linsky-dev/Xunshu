@@ -43,6 +43,29 @@ fn index_report(dir: &Path, settings: Option<&Settings>) -> Value {
     })
 }
 
+fn offline_report() -> Value {
+    #[cfg(windows)]
+    let (mechanism, verified) = (
+        "windows_firewall",
+        std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(xs_runtime::verify_windows_firewall))
+            .is_some_and(|state| state.is_ok()),
+    );
+    #[cfg(not(windows))]
+    let (mechanism, verified) = ("linux_seccomp", xs_runtime::process_filter_active());
+    let assets = match xs_inference::Assets::installed() {
+        Ok(assets) => json!({"state":"verified","sha256":assets.checksums()}),
+        Err(_) => json!({"state":"unverified"}),
+    };
+    json!({
+        "policy":"strict_air_gapped","mechanism":mechanism,
+        "outbound":if verified {"blocked"} else {"unverified"},
+        "ip_listener":"not_configured","mcp_transport":"stdio",
+        "model_resources":assets,
+    })
+}
+
 /// 仅输出白名单字段。底层错误消息、路径、授权令牌及索引记录均不得进入诊断。
 pub(crate) fn report(dir: &Path) -> Value {
     let (settings_status, settings) = match Settings::load(operations::settings_path(dir)) {
@@ -70,6 +93,7 @@ pub(crate) fn report(dir: &Path) -> Value {
     json!({
         "schema":1,"version":env!("CARGO_PKG_VERSION"),
         "os":std::env::consts::OS,"arch":std::env::consts::ARCH,"network":false,
+        "offline":offline_report(),
         "settings":{"state":settings_status,"configured_roots":roots,
             "requested_mode":settings.as_ref().map(|s| s.mode)},
         "disk":{"data_directory":disk_status},"index":index,
@@ -105,6 +129,22 @@ pub(crate) fn print_summary(report: &Value) {
         }
     }
     println!("寻枢 {} 本机诊断（已脱敏）", env!("CARGO_PKG_VERSION"));
+    let offline = &report["offline"];
+    println!(
+        "纯本地零联网自检　{}，MCP 使用标准输入输出",
+        if offline["outbound"] == "blocked" {
+            "出站阻断已核验"
+        } else {
+            "出站阻断未核验"
+        }
+    );
+    if let Some(digests) = offline["model_resources"]["sha256"].as_object() {
+        for (name, digest) in digests {
+            println!("{name}　{}", digest.as_str().unwrap_or_default());
+        }
+    } else {
+        println!("模型资源　未通过校验或未安装");
+    }
     for (name, value) in [
         ("设置", &report["settings"]["state"]),
         ("数据目录", &report["disk"]["data_directory"]),
@@ -127,6 +167,9 @@ mod tests {
         let private = temp.path().join("private-account-marker");
         let empty = report(&private);
         assert_eq!(empty["index"]["state"], "missing");
+        assert_eq!(empty["offline"]["policy"], "strict_air_gapped");
+        assert_eq!(empty["offline"]["ip_listener"], "not_configured");
+        assert_eq!(empty["offline"]["mcp_transport"], "stdio");
         assert!(!private.exists());
 
         fs::create_dir(&private).unwrap();

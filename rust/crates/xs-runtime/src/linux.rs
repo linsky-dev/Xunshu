@@ -58,8 +58,13 @@ fn ensure_local_descriptors() -> io::Result<()> {
     Ok(())
 }
 
+static INSTALLED: OnceLock<Result<(), String>> = OnceLock::new();
+
+pub(crate) fn installed() -> bool {
+    matches!(INSTALLED.get(), Some(Ok(())))
+}
+
 pub(crate) fn enforce() -> io::Result<()> {
-    static INSTALLED: OnceLock<Result<(), String>> = OnceLock::new();
     INSTALLED
         .get_or_init(|| install().map_err(|error| error.to_string()))
         .clone()

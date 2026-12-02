@@ -22,9 +22,13 @@ ort = { version = "=2.0.0-rc.12", default-features = false, features = ["load-dy
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+tar = { version = "0.4.46", default-features = false }
+tempfile = "3"
 tokenizers = { version = "=0.21.4", default-features = false, features = ["fancy-regex"] }
 xs-platform = { path = "../xs-platform" }
 xs-runtime = { path = "../xs-runtime" }
+zip = { version = "=9.0.0", default-features = false, features = ["deflate"] }
+zstd = { version = "0.13.3", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
