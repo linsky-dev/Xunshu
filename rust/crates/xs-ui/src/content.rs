@@ -976,6 +976,10 @@ impl Pane {
     }
 
     pub fn open_hit(&self, profile: &Path, path: &str) -> Result<()> {
+        crate::open_path(self.authorized_path(profile, path)?)
+    }
+
+    pub fn authorized_path<'a>(&self, profile: &Path, path: &'a str) -> Result<&'a Path> {
         let response = self
             .results
             .as_ref()
@@ -985,7 +989,7 @@ impl Pane {
             "正文结果已变更"
         );
         xs_content::validate_response(profile, response)?;
-        crate::open_path(Path::new(path))
+        Ok(Path::new(path))
     }
 
     pub fn has_visible_search(&self) -> bool {

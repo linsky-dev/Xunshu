@@ -458,7 +458,7 @@ pub(super) fn execute_result_action(
             };
             #[cfg(windows)]
             {
-                if desktop::windows::jump_active_file_dialog(target_dir)? {
+                if desktop::windows::fill_active_file_dialog(target_dir, true)? {
                     return Ok(ActionOutcome::Opened);
                 }
                 anyhow::bail!("未检测到处于前台的 Windows 打开/保存文件对话框");
@@ -468,6 +468,14 @@ pub(super) fn execute_result_action(
                 let _ = target_dir;
                 anyhow::bail!("对话框快速跳转仅支持 Windows 文件对话框");
             }
+        }
+        #[cfg(windows)]
+        ResultAction::FillDialog => {
+            ensure!(
+                desktop::windows::fill_active_file_dialog(&path, hit.is_dir)?,
+                "文件对话框已关闭"
+            );
+            Ok(ActionOutcome::Opened)
         }
     }
 }

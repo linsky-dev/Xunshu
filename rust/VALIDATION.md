@@ -12,6 +12,10 @@ RustSec 数据库 `9f3c50ad6a9b0dd1c74c5a15e16df52c7e29604c` 首次审计发现�
 
 2026-12-02，Windows 11 和 WSL Debian 通过格式、严格 Clippy 和工作区测试。真实正文工作进程完成两页合成 OFD 的收录，并验证预览按页顺序保留命中高亮、文件改动后拒绝使用旧结果。Windows 11 原生烟测验证托盘、进程切换及八种文件类别。新原生菜单和拖出的第三方程序交互仍待验收。[Windows 原生菜单 API](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-icontextmenu)
 
+## 95+ 升级 M4.2 Windows 文件对话框
+
+2026-12-02，Windows 11 Build 26300 的原生文件打开对话框通过合成端到端测试。托盘宿主识别前台对话框，贴靠按钮保留原对话框焦点，点击后冷启动快搜，按 Enter 填入合成文件的完整路径，对话框仍在等待用户确认。Windows 及 WSL Debian 工作区门禁通过。Chrome/Edge 上传、WPS 另存为、微信发文件、记事本打开以及 Ctrl+G 的资源管理器跳转待逐项验证。
+
 ## 95+ 升级 M5.1 接收目录
 
 2026-12-02，Windows 11 与 WSL Debian 均通过格式检查、严格 Clippy 与工作区测试。合成目录测试覆盖微信、企业微信、QQ、钉钉、飞书、浏览器目录发现与扩展名限制，验证同级私用缓存未进入收录候选。各客户端实际默认及重定向路径待实机核对。

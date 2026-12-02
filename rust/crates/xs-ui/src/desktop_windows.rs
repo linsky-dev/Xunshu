@@ -57,6 +57,7 @@ const MENU_EXIT: i32 = 104;
 enum Event {
     Show(View, Option<String>),
     ToggleQuick,
+    ExplorerJump,
     TrayMenu,
     AddTrayIcon,
     Exit,
@@ -114,7 +115,9 @@ unsafe extern "system" fn window_proc(
         }
         HOTKEY_MESSAGE => {
             remember_active_file_dialog();
-            if !is_foreground_fullscreen() {
+            if wparam == 1 && has_cached_file_dialog() {
+                queue(Event::ExplorerJump);
+            } else if wparam == 0 && !is_foreground_fullscreen() {
                 queue(Event::ToggleQuick);
             }
             0
@@ -158,6 +161,16 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         let event = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
         if event.flags & LLKHF_INJECTED == 0 {
             let pressed = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            // 仅在文件对话框中响应 Ctrl+G，保持该应用的日常键盘事件链。
+            if pressed
+                && event.vkCode == u32::from(b'G')
+                && unsafe { GetAsyncKeyState(i32::from(VK_CONTROL)) } < 0
+                && [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
+                    .iter()
+                    .all(|key| unsafe { GetAsyncKeyState(i32::from(*key)) } >= 0)
+            {
+                HWND.with(|hwnd| unsafe { PostMessageW(hwnd.get(), HOTKEY_MESSAGE, 1, 0) });
+            }
             let key = match event.vkCode as u16 {
                 VK_LCONTROL => Key::LeftCtrl,
                 VK_RCONTROL => Key::RightCtrl,
@@ -199,6 +212,121 @@ struct HostWindow(HWND);
 impl Drop for HostWindow {
     fn drop(&mut self) {
         unsafe { DestroyWindow(self.0) };
+    }
+}
+
+struct DialogAssist {
+    window: HostWindow,
+    placement: Option<(HWND, i32, i32)>,
+}
+
+unsafe extern "system" fn dialog_assist_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    subclass: usize,
+    _: usize,
+) -> LRESULT {
+    match message {
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_LBUTTONUP => {
+            remember_active_file_dialog();
+            if LAST_FILE_DIALOG.load(Ordering::Acquire) != 0 {
+                queue(Event::Show(View::Quick, None));
+            }
+            unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+        }
+        WM_NCDESTROY => {
+            unsafe { RemoveWindowSubclass(hwnd, Some(dialog_assist_proc), subclass) };
+            unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+        }
+        _ => unsafe { DefSubclassProc(hwnd, message, wparam, lparam) },
+    }
+}
+
+impl DialogAssist {
+    fn new(owner: HWND, instance: HINSTANCE) -> Option<Self> {
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                wide("BUTTON").as_ptr(),
+                wide("寻枢 · 搜索文件").as_ptr(),
+                WS_POPUP | BS_PUSHBUTTON as u32,
+                0,
+                0,
+                0,
+                0,
+                owner,
+                null_mut(),
+                instance,
+                null(),
+            )
+        };
+        if hwnd.is_null() {
+            return None;
+        }
+        let window = HostWindow(hwnd);
+        if unsafe { SetWindowSubclass(hwnd, Some(dialog_assist_proc), 1, 0) } == 0 {
+            return None;
+        }
+        Some(Self {
+            window,
+            placement: None,
+        })
+    }
+
+    fn update(&mut self) {
+        let dialog = unsafe { GetForegroundWindow() };
+        if file_dialog_edit(dialog).is_none() {
+            if self.placement.take().is_some() {
+                unsafe { ShowWindow(self.window.0, SW_HIDE) };
+            }
+            return;
+        }
+        let mut rect = RECT::default();
+        let monitor = unsafe { MonitorFromWindow(dialog, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if monitor.is_null()
+            || unsafe {
+                GetWindowRect(dialog, &mut rect) == 0 || GetMonitorInfoW(monitor, &mut info) == 0
+            }
+        {
+            return;
+        }
+        let work = info.rcWork;
+        let width = 168;
+        let height = 32;
+        let x = rect
+            .right
+            .saturating_sub(width)
+            .clamp(work.left, (work.right - width).max(work.left));
+        let y = if rect.bottom + height <= work.bottom {
+            rect.bottom
+        } else {
+            (rect.top - height).max(work.top)
+        };
+        let position = (dialog, x, y);
+        if self.placement == Some(position) {
+            return;
+        }
+        if unsafe {
+            SetWindowPos(
+                self.window.0,
+                HWND_TOPMOST,
+                x,
+                y,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        } != 0
+        {
+            self.placement = Some(position);
+        }
     }
 }
 
@@ -500,11 +628,9 @@ impl Host {
             } else {
                 unsafe { AllowSetForegroundWindow(renderer.child.id()) };
                 let dialog_hwnd = LAST_FILE_DIALOG.load(Ordering::Acquire);
-                if dialog_hwnd != 0 {
-                    let _ = renderer
-                        .commands
-                        .try_send(HostMessage::FileDialog(dialog_hwnd));
-                }
+                let _ = renderer
+                    .commands
+                    .try_send(HostMessage::FileDialog(dialog_hwnd));
                 if renderer
                     .commands
                     .try_send(HostMessage::Show { view, query })
@@ -618,6 +744,8 @@ impl Host {
         }
         if let Some(renderer) = &self.renderer {
             if ready {
+                let dialog = LAST_FILE_DIALOG.load(Ordering::Acquire);
+                let _ = renderer.commands.try_send(HostMessage::FileDialog(dialog));
                 if let Some(scan) = &self.scan {
                     let message = scan
                         .progress
@@ -1096,6 +1224,7 @@ pub fn run(
     let _hook = KeyboardHook(hook);
     let tray = Tray::new(hwnd);
     ensure!(tray.add(), "Windows 托盘不可用，无法启动寻枢常驻模式");
+    let mut dialog_assist = DialogAssist::new(hwnd, instance);
     let mut queries = [String::new(), String::new()];
     queries[view.index()] = query;
     let mut host = Host {
@@ -1124,6 +1253,7 @@ pub fn run(
         host.show(view, None)?;
     }
     let mut message: MSG = unsafe { zeroed() };
+    let mut last_explorer = 0_isize;
     loop {
         match unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } {
             -1 => return Err(os_error("寻枢常驻消息循环失败")),
@@ -1134,10 +1264,21 @@ pub fn run(
             },
         }
         host.update()?;
+        let foreground = unsafe { GetForegroundWindow() };
+        if is_explorer_window(foreground) {
+            last_explorer = foreground as isize;
+        }
+        if let Some(assist) = dialog_assist.as_mut() {
+            assist.update();
+        }
         for event in events.try_iter() {
             let result = match event {
                 Event::Show(view, query) => host.show(view, query).map(|_| false),
                 Event::ToggleQuick => host.toggle().map(|_| false),
+                Event::ExplorerJump => {
+                    jump_to_explorer(LAST_FILE_DIALOG.load(Ordering::Acquire), last_explorer);
+                    Ok(false)
+                }
                 Event::TrayMenu => host.tray_menu(),
                 Event::AddTrayIcon => {
                     tray.add();
@@ -1196,7 +1337,7 @@ pub fn focus_from_gesture(window: HWND) -> bool {
                 AttachThreadInput(current_thread, foreground_thread, 0);
             }
         }
-        true
+        GetForegroundWindow() == window
     }
 }
 
@@ -1440,27 +1581,161 @@ fn is_foreground_fullscreen() -> bool {
 }
 
 static LAST_FILE_DIALOG: AtomicIsize = AtomicIsize::new(0);
+static EXPLORER_JUMP_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-fn is_standard_file_dialog(hwnd: HWND) -> bool {
+fn is_explorer_window(window: HWND) -> bool {
+    let mut class = [0_u16; 20];
+    let length = unsafe { GetClassNameW(window, class.as_mut_ptr(), class.len() as i32) };
+    length > 0
+        && matches!(
+            String::from_utf16_lossy(&class[..length as usize]).as_str(),
+            "CabinetWClass" | "ExploreWClass"
+        )
+}
+
+fn last_explorer_directory(last: isize) -> Option<PathBuf> {
+    use windows::{
+        core::Interface,
+        Win32::{
+            System::{
+                Com::{
+                    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_LOCAL_SERVER,
+                    COINIT_APARTMENTTHREADED,
+                },
+                Variant::VARIANT,
+            },
+            UI::Shell::{IShellWindows, IWebBrowserApp, ShellWindows},
+        },
+    };
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() }.ok()?;
+    let _com = Apartment;
+    let windows: IShellWindows =
+        unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER) }.ok()?;
+    let mut only = None;
+    let mut ambiguous = false;
+    for index in 0..unsafe { windows.Count() }.ok()?.min(64) {
+        let row = (|| -> Option<(isize, PathBuf)> {
+            let browser = unsafe { windows.Item(&VARIANT::from(index)) }
+                .ok()?
+                .cast::<IWebBrowserApp>()
+                .ok()?;
+            let hwnd = unsafe { browser.HWND() }.ok()?.0;
+            if !is_explorer_window(hwnd as HWND) {
+                return None;
+            }
+            let uri = unsafe { browser.LocationURL() }.ok()?.to_string();
+            if !uri.starts_with("file:///") {
+                return None;
+            }
+            let mut buffer = vec![0_u16; 32768];
+            let mut length = buffer.len() as u32;
+            if unsafe {
+                PathCreateFromUrlW(wide(&uri).as_ptr(), buffer.as_mut_ptr(), &mut length, 0)
+            } < 0
+            {
+                return None;
+            }
+            let length = buffer.iter().position(|code| *code == 0)?;
+            let path = PathBuf::from(OsString::from_wide(&buffer[..length]));
+            xs_platform::validate_local_path(&path, false).ok()?;
+            std::fs::symlink_metadata(&path)
+                .ok()?
+                .is_dir()
+                .then_some((hwnd, path))
+        })();
+        if let Some((window, path)) = row {
+            if window == last {
+                return Some(path);
+            }
+            if let Some(known) = only.replace(path) {
+                ambiguous |= only.as_ref() != Some(&known);
+            }
+        }
+    }
+    if ambiguous {
+        None
+    } else {
+        only
+    }
+}
+
+fn jump_to_explorer(dialog: isize, explorer: isize) {
+    if dialog == 0 || EXPLORER_JUMP_ACTIVE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    thread::spawn(move || {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                EXPLORER_JUMP_ACTIVE.store(false, Ordering::Release);
+            }
+        }
+        let _reset = Reset;
+        if let Some(path) = last_explorer_directory(explorer) {
+            let dialog = dialog as HWND;
+            if unsafe { GetForegroundWindow() } == dialog {
+                if let Some(edit) = file_dialog_edit(dialog) {
+                    let _ = fill_dialog(dialog, edit, &path, true);
+                }
+            }
+        }
+    });
+}
+
+fn file_dialog_edit(hwnd: HWND) -> Option<HWND> {
     if hwnd.is_null() {
-        return false;
+        return None;
     }
     unsafe {
-        if IsWindow(hwnd) == 0 {
-            return false;
+        if IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 {
+            return None;
         }
-        let mut class_buf = [0u16; 64];
-        let len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
-        len > 0 && String::from_utf16_lossy(&class_buf[..len as usize]) == "#32770"
+        let mut class = [0_u16; 8];
+        if GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) != 6
+            || !class[..6].iter().copied().eq("#32770".encode_utf16())
+        {
+            return None;
+        }
+        // Windows SDK 的 cmb13 为标准对话框文件名控件。
+        let file_name = GetDlgItem(hwnd, 0x047c);
+        let combo_ex = if file_name.is_null() {
+            FindWindowExW(hwnd, null_mut(), wide("ComboBoxEx32").as_ptr(), null())
+        } else {
+            file_name
+        };
+        if combo_ex.is_null() {
+            return None;
+        }
+        let edit_name = wide("Edit");
+        let direct = FindWindowExW(combo_ex, null_mut(), edit_name.as_ptr(), null());
+        if !direct.is_null() {
+            return Some(direct);
+        }
+        let combo = FindWindowExW(combo_ex, null_mut(), wide("ComboBox").as_ptr(), null());
+        let edit = if combo.is_null() {
+            null_mut()
+        } else {
+            FindWindowExW(combo, null_mut(), edit_name.as_ptr(), null())
+        };
+        (!edit.is_null()).then_some(edit)
     }
 }
 
 /// 在唤起寻枢窗口前缓存当前前台的 Windows 打开/保存对话框句柄，避免焦点切换后丢失目标。
 fn remember_active_file_dialog() {
     let fg = unsafe { GetForegroundWindow() };
-    if is_standard_file_dialog(fg) {
-        LAST_FILE_DIALOG.store(fg as isize, Ordering::Release);
-    }
+    let dialog = if file_dialog_edit(fg).is_some() {
+        fg as isize
+    } else {
+        0
+    };
+    LAST_FILE_DIALOG.store(dialog, Ordering::Release);
 }
 
 pub(crate) fn set_cached_file_dialog(hwnd: isize) {
@@ -1469,39 +1744,56 @@ pub(crate) fn set_cached_file_dialog(hwnd: isize) {
 
 /// Listary 式 Quick Switch 底层入口：优先使用唤起前缓存的标准 Windows 文件对话框（#32770）
 /// 句柄（其次检查当前前台），将路径直接导航到目标目录。
-pub(crate) fn jump_active_file_dialog(target_dir: &Path) -> Result<bool> {
-    let target = target_dir.to_str().context("目标目录路径无效")?;
+pub(crate) fn has_cached_file_dialog() -> bool {
+    file_dialog_edit(LAST_FILE_DIALOG.load(Ordering::Acquire) as HWND).is_some()
+}
+
+pub(crate) fn fill_active_file_dialog(target: &Path, navigate_directory: bool) -> Result<bool> {
     unsafe {
         let cached = LAST_FILE_DIALOG.load(Ordering::Acquire) as HWND;
-        let dialog = if is_standard_file_dialog(cached) {
-            cached
+        let (dialog, edit) = if let Some(edit) = file_dialog_edit(cached) {
+            (cached, edit)
         } else {
             let fg = GetForegroundWindow();
-            if is_standard_file_dialog(fg) {
-                fg
+            if let Some(edit) = file_dialog_edit(fg) {
+                (fg, edit)
             } else {
                 return Ok(false);
             }
         };
-        let combo_ex = FindWindowExW(dialog, null_mut(), wide("ComboBoxEx32").as_ptr(), null());
-        let combo = if !combo_ex.is_null() {
-            FindWindowExW(combo_ex, null_mut(), wide("ComboBox").as_ptr(), null())
-        } else {
-            null_mut()
-        };
-        let edit = if !combo.is_null() {
-            FindWindowExW(combo, null_mut(), wide("Edit").as_ptr(), null())
-        } else {
-            FindWindowExW(dialog, null_mut(), wide("Edit").as_ptr(), null())
-        };
-        if edit.is_null() {
-            return Ok(false);
-        }
-        let path_w = wide(target);
-        SendMessageW(edit, WM_SETTEXT, 0, path_w.as_ptr() as LPARAM);
-        PostMessageW(edit, WM_KEYDOWN, VK_RETURN as WPARAM, 0);
+        fill_dialog(dialog, edit, target, navigate_directory)?;
         Ok(true)
     }
+}
+
+fn fill_dialog(dialog: HWND, edit: HWND, target: &Path, navigate_directory: bool) -> Result<()> {
+    let path_w = wide(target.as_os_str());
+    let mut changed = 0;
+    unsafe {
+        ensure!(
+            SendMessageTimeoutW(
+                edit,
+                WM_SETTEXT,
+                0,
+                path_w.as_ptr() as LPARAM,
+                SMTO_ABORTIFHUNG,
+                350,
+                &mut changed
+            ) != 0
+                && changed != 0,
+            "文件对话框暂未接收路径"
+        );
+        SetForegroundWindow(dialog);
+        if navigate_directory {
+            let button = GetDlgItem(dialog, IDOK);
+            ensure!(!button.is_null(), "文件对话框缺少确认按钮");
+            ensure!(
+                PostMessageW(button, BM_CLICK, 0, 0) != 0,
+                "文件对话框未接收目录跳转"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

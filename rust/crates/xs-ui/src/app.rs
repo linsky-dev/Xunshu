@@ -560,6 +560,8 @@ enum ResultAction {
     CopyPath,
     Preview,
     QuickSwitch,
+    #[cfg(windows)]
+    FillDialog,
 }
 
 enum ActionOutcome {
@@ -1750,6 +1752,11 @@ impl App {
     }
     fn open_selected(&mut self, ctx: &egui::Context) {
         if self.view == View::Quick {
+            #[cfg(windows)]
+            if desktop::windows::has_cached_file_dialog() && self.selected.is_some() {
+                self.result_action(ctx, ResultAction::FillDialog);
+                return;
+            }
             if let Some(row) = self.selected_app {
                 self.launch_app(row, ctx);
                 return;
@@ -2208,6 +2215,22 @@ impl App {
     }
 
     fn open_body_result(&mut self, path: &str, ctx: &egui::Context) {
+        #[cfg(windows)]
+        if self.view == View::Quick && desktop::windows::has_cached_file_dialog() {
+            let result = (|| -> Result<()> {
+                let target = self.content.authorized_path(&self.data_dir, path)?;
+                ensure!(
+                    desktop::windows::fill_active_file_dialog(target, false)?,
+                    "文件对话框已关闭"
+                );
+                Ok(())
+            })();
+            match result {
+                Ok(()) => self.request_close(ctx),
+                Err(error) => self.error = Some(format!("{error:#}")),
+            }
+            return;
+        }
         match self.content.open_hit(&self.data_dir, path) {
             Ok(()) => {
                 self.activity_job(ctx, Some(activity::Edit::RecordLaunch(path.to_owned())));
