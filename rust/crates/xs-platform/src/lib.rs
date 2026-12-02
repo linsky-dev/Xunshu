@@ -48,6 +48,7 @@ pub enum PlatformError {
 pub type Result<T> = std::result::Result<T, PlatformError>;
 
 pub mod apps;
+pub mod background;
 mod local;
 /// Validates an absolute, explicit local path without following user-supplied links.
 /// `allow_missing` accepts only a missing suffix after all existing ancestors pass.

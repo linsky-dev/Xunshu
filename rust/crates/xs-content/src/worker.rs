@@ -130,6 +130,11 @@ pub fn extract_worker_serve(mut input: impl Read, mut output: impl Write) -> Res
 pub(crate) struct ExtractClient(Transport);
 
 impl ExtractClient {
+    #[cfg(windows)]
+    pub(crate) fn set_background_pressure(&self, reduced: bool) {
+        self.0.set_background_pressure(reduced);
+    }
+
     pub(crate) fn start(
         executable: &Path,
         options: &WorkerOptions,
@@ -213,6 +218,8 @@ pub(crate) mod platform {
                 if libc::getppid() != parent {
                     return Err(io::Error::from_raw_os_error(libc::ESRCH));
                 }
+                // UOS/Linux 允许调低自己的运行优先级，兼容原有工作进程资源限制。
+                let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 5);
                 Ok(())
             });
         }

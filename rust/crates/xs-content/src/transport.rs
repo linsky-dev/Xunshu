@@ -34,6 +34,22 @@ pub(crate) struct Transport {
 }
 
 impl Transport {
+    #[cfg(windows)]
+    pub(crate) fn set_background_pressure(&self, reduced: bool) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::{
+            SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
+        };
+        let priority = if reduced {
+            IDLE_PRIORITY_CLASS
+        } else {
+            BELOW_NORMAL_PRIORITY_CLASS
+        };
+        unsafe {
+            let _ = SetPriorityClass(self.child.as_raw_handle(), priority);
+        }
+    }
+
     pub(crate) fn start(
         mut command: Command,
         memory_mib: u32,

@@ -119,6 +119,11 @@ pub(crate) struct ModelClient {
 }
 
 impl ModelClient {
+    #[cfg(windows)]
+    pub(crate) fn set_background_pressure(&self, reduced: bool) {
+        self.process.set_background_pressure(reduced);
+    }
+
     pub(crate) fn start(
         executable: &Path,
         options: &WorkerOptions,

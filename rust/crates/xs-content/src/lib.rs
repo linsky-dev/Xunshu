@@ -550,7 +550,7 @@ fn rebuild_inner(
     let automatic = use_queue && policy.settings.content_follows_roots;
     let mut traversal_complete = true;
     report.targeted_update = entries.is_some();
-    let entries = match entries {
+    let mut entries = match entries {
         Some(entries) => entries,
         None => {
             let scan =
@@ -568,6 +568,14 @@ fn rebuild_inner(
             scan.entries
         }
     };
+    if automatic {
+        entries.sort_unstable_by(|left, right| {
+            right
+                .modified
+                .cmp(&left.modified)
+                .then(left.path.cmp(&right.path))
+        });
+    }
     // Bind a candidate to the exact selected event set; partial candidates must
     // never be mistaken for full-scope reconciliation or a different event set.
     let checkpoint_key = if report.targeted_update {
@@ -660,6 +668,9 @@ fn rebuild_inner(
     }
     let mut dirty = 0;
     let mut last_checkpoint = std::time::Instant::now();
+    let mut pacing = automatic.then(xs_platform::background::Sampler::default);
+    #[cfg(windows)]
+    let mut reduced_priority = false;
     for entry in entries.into_iter().filter(|entry| !entry.is_dir) {
         if cancel.load(Ordering::Acquire) {
             report.cancelled = true;
@@ -700,6 +711,26 @@ fn rebuild_inner(
                         continue;
                     }
                 }
+            }
+        }
+        if let Some(pacing) = pacing.as_mut() {
+            // 等待发生在发送正文前。取消快速结束，配置撤销由抽取入口重新校验。
+            let delay = pacing.delay();
+            #[cfg(windows)]
+            if reduced_priority != !delay.is_zero() {
+                reduced_priority = !delay.is_zero();
+                extractor.set_background_pressure(reduced_priority);
+                if let Some(model) = model.as_ref() {
+                    model.set_background_pressure(reduced_priority);
+                }
+            }
+            let until = std::time::Instant::now() + delay;
+            while let Some(remaining) = until.checked_duration_since(std::time::Instant::now()) {
+                if cancel.load(Ordering::Acquire) {
+                    report.cancelled = true;
+                    return Ok(report);
+                }
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(25)));
             }
         }
         let document = extract_authorized(&policy, dir, &path, &mut extractor, &extension, cancel);

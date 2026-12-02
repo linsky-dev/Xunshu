@@ -1,5 +1,9 @@
 # 寻枢 Rust 历史验证与当前版本差异
 
+## 95+ 升级 M6.1 后台收录节奏
+
+2026-12-02，Windows 11 与 WSL Debian 通过格式、严格 Clippy 和完整工作区测试。自动正文收录按修改时间降序，系统采样最多每秒一次。策略回归覆盖 CPU 超过 60%、电池供电、演示或全屏、插电恢复。Windows 调低后台工作进程优先级，Linux 工作进程使用较低的调度优先级。Linux 键鼠空闲和全屏检测尚未接入。当前保留原子发布，首次收录 1 分钟内可查询与后台 CPU P95 目标仍待验证。[Windows 演示状态定义](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/ne-shellapi-query_user_notification_state)
+
 ## 95+ 升级 M4.1 桌面模块拆分
 
 2026-12-02，拆分后的快搜、工作台、主题、预览和结果操作在 Windows 11 与 WSL Debian 通过格式、严格 Clippy 和完整工作区测试。模块拆分保持现有行为。实际热键到输入框聚焦的 20 ms 指标待测。
