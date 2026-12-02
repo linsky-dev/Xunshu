@@ -5,6 +5,7 @@ use anyhow::{bail, ensure, Context as _, Result};
 use desktop::{HostMessage, RendererMessage, View};
 use eframe::egui::{self, Color32, FontId, RichText, Stroke, Vec2};
 use std::{
+    collections::HashSet,
     io::Read,
     path::{Path, PathBuf},
     sync::{
@@ -623,6 +624,8 @@ struct App {
     smart_mode: bool,
     offset: usize,
     sort: Option<ColumnSort>,
+    fold_versions: bool,
+    expanded_versions: HashSet<u32>,
     budget_ms: u64,
     search_due: Option<Instant>,
     gate: SearchGate,
@@ -1053,6 +1056,8 @@ impl App {
             smart_mode: true,
             offset: 0,
             sort: None,
+            fold_versions: true,
+            expanded_versions: HashSet::new(),
             budget_ms: 2500,
             search_due: None,
             gate: SearchGate::default(),
@@ -1136,6 +1141,7 @@ impl App {
 
     fn query_edited(&mut self) {
         desktop::limit_query(&mut self.query);
+        self.expanded_versions.clear();
         self.emit_desktop(&RendererMessage::Query {
             view: self.view,
             query: self.query.clone(),
@@ -1543,6 +1549,7 @@ impl App {
         self.cancel_query();
         let request = self.gate.next();
         let epoch = self.gate.epoch;
+        let duplicate_query = xs_core::duplicates::Mode::from_query(&self.query);
         let query = self
             .filter
             .query(&filename_query(&self.query, self.smart_mode));
@@ -1583,6 +1590,15 @@ impl App {
                     "搜索范围已被其他窗口或命令行修改，请重新加载后再搜索。"
                 );
                 operations::validate_index_scope(&index, &current_settings)?;
+                if let Some(mode) = duplicate_query? {
+                    return xs_core::duplicates::search(
+                        &dir,
+                        &index,
+                        mode,
+                        &options,
+                        Some(&cancel),
+                    );
+                }
                 if sort.is_none() && options.offset == 0 && !query.trim().is_empty() {
                     let preview_options = SearchOptions {
                         limit: options.limit.min(16),
@@ -3280,6 +3296,26 @@ impl App {
         let coverage_complete = response.coverage_complete;
         let count = response.results.len();
         let items = &response.results;
+        if ui
+            .checkbox(&mut self.fold_versions, "折叠相似版本")
+            .changed()
+        {
+            self.expanded_versions.clear();
+        }
+        let mut visible = Vec::with_capacity(items.len());
+        if self.fold_versions {
+            for group in xs_core::versions::group_page(items) {
+                let representative = group.representative;
+                let row_id = items[representative].id;
+                let expanded = self.expanded_versions.contains(&row_id);
+                visible.push((representative, group.older.len(), expanded));
+                if expanded {
+                    visible.extend(group.older.into_iter().map(|row| (row, 0, false)));
+                }
+            }
+        } else {
+            visible.extend((0..count).map(|row| (row, 0, false)));
+        }
         ui.add_space(5.0);
         let table = ui.available_width() >= 485.0;
         let (header, _) =
@@ -3300,6 +3336,7 @@ impl App {
         }
         let mut action = None;
         let mut selected = self.selected;
+        let mut toggle_group = None;
         #[cfg(windows)]
         let mut dragged = None;
         let list_height = (ui.available_height() - if inspector { 70.0 } else { 108.0 }).max(100.0);
@@ -3308,8 +3345,9 @@ impl App {
             .id_salt("results")
             .max_height(list_height)
             .auto_shrink([false, false])
-            .show_rows(ui, row_height, count, |ui, rows| {
-                for row in rows {
+            .show_rows(ui, row_height, visible.len(), |ui, rows| {
+                for item in rows {
+                    let (row, versions, expanded) = visible[item];
                     let hit = &items[row];
                     #[cfg(windows)]
                     let can_drag = hit.source == "local" && !hit.is_dir && !self.opening;
@@ -3390,6 +3428,11 @@ impl App {
                     } else {
                         rect.right() - 65.0
                     };
+                    let name_end = if versions == 0 {
+                        name_end
+                    } else {
+                        name_end - 72.0
+                    };
                     let name_y = if table {
                         rect.top() + 10.0
                     } else {
@@ -3405,6 +3448,25 @@ impl App {
                     label.wrap.max_rows = 1;
                     label.wrap.break_anywhere = true;
                     name.galley(egui::pos2(columns[0], name_y), name.layout_job(label), INK);
+                    if versions != 0 {
+                        let control = egui::Rect::from_center_size(
+                            egui::pos2(name_end + 34.0, rect.center().y),
+                            Vec2::new(68.0, 22.0),
+                        );
+                        let label = if expanded {
+                            "收起版本".to_owned()
+                        } else {
+                            format!("+{versions} 个版本")
+                        };
+                        if ui
+                            .put(control, egui::Button::new(label).small())
+                            .on_hover_text("查看各版本的时间、大小和位置")
+                            .clicked()
+                        {
+                            toggle_group = Some(hit.id);
+                            selected = Some(row);
+                        }
+                    }
                     let folder = Path::new(&hit.path)
                         .parent()
                         .filter(|path| !path.as_os_str().is_empty());
@@ -3458,17 +3520,36 @@ impl App {
                 .ctx()
                 .input(|i| i.modifiers.command && i.key_pressed(egui::Key::G))
         {
-            self.result_action(ctx, ResultAction::QuickSwitch);
+            action = Some(ResultAction::QuickSwitch);
         }
         if self.wizard.is_none() && !ui.ctx().wants_keyboard_input() {
+            let current = self
+                .selected
+                .and_then(|row| visible.iter().position(|(entry, _, _)| *entry == row));
             if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-                self.selected = Some(self.selected.map_or(0, |n| (n + 1).min(count - 1)));
+                self.selected = visible
+                    .get(current.map_or(0, |n| (n + 1).min(visible.len() - 1)))
+                    .map(|item| item.0);
             }
             if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-                self.selected = Some(self.selected.unwrap_or(0).saturating_sub(1));
+                self.selected = visible
+                    .get(current.unwrap_or(0).saturating_sub(1))
+                    .map(|item| item.0);
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                if let Some((row, versions, _)) = current.and_then(|n| visible.get(n)) {
+                    if *versions > 0 {
+                        toggle_group = Some(items[*row].id);
+                    }
+                }
             }
             if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 action = Some(ResultAction::Open);
+            }
+        }
+        if let Some(group) = toggle_group {
+            if !self.expanded_versions.remove(&group) {
+                self.expanded_versions.insert(group);
             }
         }
         ui.separator();

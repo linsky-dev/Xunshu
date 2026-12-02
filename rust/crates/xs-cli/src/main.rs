@@ -573,15 +573,22 @@ fn run() -> Result<()> {
                 )?);
             }
             let index = operations::load_index(&dir)?;
-            let response = index.search(
-                &query,
-                &SearchOptions {
-                    limit,
-                    offset,
-                    time_budget_ms: timeout_ms,
-                },
-                None,
-            )?;
+            let options = SearchOptions {
+                limit,
+                offset,
+                time_budget_ms: timeout_ms,
+            };
+            let response = match xs_core::duplicates::Mode::from_query(&query)? {
+                Some(mode) => {
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let signal = Arc::clone(&stop);
+                    ctrlc::set_handler(move || {
+                        signal.store(true, std::sync::atomic::Ordering::Release)
+                    })?;
+                    xs_core::duplicates::search(&dir, &index, mode, &options, Some(&stop))?
+                }
+                None => index.search(&query, &options, None)?,
+            };
             operations::validate_index_scope(&index, &operations::load_settings(&dir)?)?;
             serde_json::to_value(response)?
         }

@@ -5304,6 +5304,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "xs-platform",
  "xs-query",

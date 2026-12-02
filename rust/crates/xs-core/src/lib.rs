@@ -9,7 +9,9 @@ pub use index::{
     SearchHit, SearchOptions, SearchResponse,
 };
 
+pub mod duplicates;
 pub mod operations;
 pub mod service;
+pub mod versions;
 
 pub mod changes;
