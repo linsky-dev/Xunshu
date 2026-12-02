@@ -1,5 +1,15 @@
 # 寻枢 Rust 历史验证与当前版本差异
 
+## 首次引导与搜索排查
+
+2026-12-02，`0.18.0-alpha.10`。新装和升级均在第一次打开正常主窗口时展示一次引导，随后通过左栏重播。示例用内存索引验证 `动议 2026 pdf`，确认收录前不保存范围。原生 Debian X11 验证了首次展示、跳过后重启、独立快捷窗不触发展示、帮助重播和示例命中。升级样本设置与当前索引指针的 SHA-256 保持一致。已检查 125% 和 150% 缩放以及长英文数字输入和中文粘贴。
+
+查询过程中按首次扫描、部分覆盖、未完成和无文件名匹配展示状态。清除分类保留查询，空结果可直接打开路径诊断并聚焦路径输入框。正文待收录、已关闭和部分覆盖使用各自提示。设计参考短、可跳过的引导与按场景教学。 [Apple Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines/onboarding) · [Microsoft Fluent](https://fluent2.microsoft.design/onboarding) · [Listary](https://help.listary.com/search-file) · [Everything](https://www.voidtools.com/en-us/support/everything/using_everything/)
+
+此次 Windows 和 Linux 工作区分别通过 268 项和 286 项测试。Windows 11 Build 26300 最终包通过覆盖升级、配置保留、桌面快捷方式、托盘及普通权限验证。UOS amd64 用 Debian X11 验证应用入口和托盘。UOS ARM64 使用官方 UOS Desktop 20 Professional 1070 镜像在 DDE/X11 安装最终包并实测引导，确认 GLVND 1.1.0.3 环境只载入 EGL。该虚拟机使用软件图形。Windows 10、UOS amd64 原生 DDE 与用户环境中的特定输入法组合仍待复验。
+
+同一 Debian X11 虚拟显示下用 1,000 份合成文件和同一个索引交替测量五轮。进程启动至原生窗口可见的中位数由 `alpha.9` 的 120 ms 到 `alpha.10` 的 123 ms。文件名查询首批 20 项的核心耗时中位数分别为 0.146 ms 和 0.153 ms，该指标不含键入和绘制。
+
 ## 空格组合搜索、输入响应和本地诊断
 
 2026-12-02，`0.18.0-alpha.9`。主窗口和快捷窗复用空格组合条件，普通多词查询末尾的常见后缀参与类型过滤。例如 `动议 2026 pdf` 在文件名或正文中同时匹配两个词，并只返回 PDF。显式语法和现有分类继续生效。
