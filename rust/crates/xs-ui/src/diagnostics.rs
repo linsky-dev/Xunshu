@@ -14,6 +14,7 @@ use xs_platform::{check_filename_scope, FileRevision, FilenameCoverage, ScanProg
 enum Task {
     Read,
     Export(PathBuf),
+    Feedback,
 }
 
 struct Snapshot {
@@ -51,7 +52,13 @@ fn publication_age(dir: &Path, generation: u64) -> Option<Duration> {
     SystemTime::now().duration_since(modified).ok()
 }
 
-type Outcome = Result<(Snapshot, bool), &'static str>;
+enum Exported {
+    None,
+    Doctor,
+    Feedback(PathBuf),
+}
+
+type Outcome = Result<(Snapshot, Exported), &'static str>;
 
 #[derive(Default)]
 pub(crate) struct Pane {
@@ -63,6 +70,7 @@ pub(crate) struct Pane {
     snapshot: Option<Snapshot>,
     notice: Option<&'static str>,
     error: Option<&'static str>,
+    feedback: Option<PathBuf>,
 }
 
 impl Pane {
@@ -76,11 +84,13 @@ impl Pane {
     fn start(&mut self, ctx: &egui::Context, dir: &Path, task: Task) {
         self.notice = None;
         self.error = None;
+        self.feedback = None;
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         let dir = dir.to_path_buf();
         std::thread::spawn(move || {
-            let export = matches!(&task, Task::Export(_));
+            let export = !matches!(&task, Task::Read);
+            let feedback = matches!(&task, Task::Feedback);
             let mut args = vec!["doctor".into(), "--json".into()];
             if let Task::Export(path) = task {
                 args.extend(["--export".into(), path.to_string_lossy().into_owned()]);
@@ -95,7 +105,19 @@ impl Pane {
                     }
                 })
                 .and_then(|report| Snapshot::read(&dir, report))
-                .map(|snapshot| (snapshot, export));
+                .and_then(|snapshot| {
+                    let exported = if feedback {
+                        Exported::Feedback(
+                            crate::runtime_log::export(&dir, snapshot.report.clone())
+                                .map_err(|_| "反馈文件无法保存，请检查磁盘空间和目录权限。")?,
+                        )
+                    } else if export {
+                        Exported::Doctor
+                    } else {
+                        Exported::None
+                    };
+                    Ok((snapshot, exported))
+                });
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -117,8 +139,10 @@ impl Pane {
                 Ok(Ok((snapshot, exported))) => {
                     self.pending = None;
                     self.snapshot = Some(snapshot);
-                    if exported {
-                        self.notice = Some("脱敏报告已导出为新文件。");
+                    match exported {
+                        Exported::None => {}
+                        Exported::Doctor => self.notice = Some("脱敏报告已导出为新文件。"),
+                        Exported::Feedback(path) => self.feedback = Some(path),
                     }
                 }
                 Ok(Err(error)) => {
@@ -178,6 +202,23 @@ impl Pane {
                         .add_enabled(can_rebuild, egui::Button::new("重新扫描已授权范围"))
                         .clicked();
                 });
+                ui.separator();
+                ui.label("反馈文件保存在本机，包含脱敏诊断及最近运行事件，可查看后自行分享。");
+                if ui
+                    .add_enabled(
+                        self.pending.is_none(),
+                        egui::Button::new("一键生成问题反馈"),
+                    )
+                    .clicked()
+                {
+                    task = Some(Task::Feedback);
+                }
+                if let Some(path) = &self.feedback {
+                    ui.label(format!("反馈已生成：{}", path.display()));
+                    if ui.small_button("复制反馈文件路径").clicked() {
+                        ui.ctx().copy_text(path.display().to_string());
+                    }
+                }
                 ui.separator();
                 ui.label(
                     "导出会重新检查索引。报告仅含版本、状态和统计数字，省略路径、查询和正文。",

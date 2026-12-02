@@ -577,6 +577,10 @@ impl Host {
             .try_wait()
             .context("无法读取寻枢界面的进程状态")?;
         if let Some(status) = exit.filter(|status| !status.success()) {
+            crate::runtime_log::event(
+                crate::runtime_log::Event::RendererExit,
+                [u64::from(status.code().unwrap_or(-1) as u32), 0, 0],
+            );
             // 进程可能在 DLL 加载阶段退出，尚未来得及建立窗口或回报错误。
             if !renderer.reported_failure
                 && !renderer.updates.try_iter().any(|event| {

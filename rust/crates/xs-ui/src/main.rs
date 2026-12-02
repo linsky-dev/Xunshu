@@ -25,6 +25,7 @@ mod desktop;
 #[cfg(target_os = "linux")]
 mod desktop_linux;
 mod diagnostics;
+mod runtime_log;
 mod scope_estimate;
 mod utility;
 
@@ -458,6 +459,29 @@ struct ScanSummary {
     elapsed_ms: f64,
     errors: Vec<String>,
     skipped: u64,
+    #[serde(default)]
+    skipped_disappeared: u64,
+    #[serde(default)]
+    skipped_non_utf8: u64,
+}
+
+impl ScanSummary {
+    fn skipped_notice(&self) -> String {
+        let mut detail = String::new();
+        if self.skipped_disappeared > 0 {
+            detail.push_str(&format!(
+                " 扫描期间有 {} 项已删除或改名。",
+                self.skipped_disappeared
+            ));
+        }
+        if self.skipped_non_utf8 > 0 {
+            detail.push_str(&format!(
+                " 有 {} 项文件名编码无法收录。",
+                self.skipped_non_utf8
+            ));
+        }
+        detail
+    }
 }
 struct SettingsSaved {
     settings: Settings,
@@ -590,6 +614,7 @@ struct App {
     gate: SearchGate,
     search_cancel: Option<Arc<AtomicBool>>,
     searching: bool,
+    search_deadline: Option<Instant>,
     results: Option<SearchResponse>,
     selected: Option<usize>,
     selected_app: Option<usize>,
@@ -718,6 +743,7 @@ fn run_scan(
             .report
             .errors
             .iter()
+            .filter(|error| error.kind != "non_utf8")
             .take(8)
             .map(|error| {
                 let mut text = error.to_string();
@@ -730,6 +756,8 @@ fn run_scan(
             + outcome.report.skipped_excluded
             + outcome.report.skipped_non_utf8
             + outcome.report.skipped_special,
+        skipped_disappeared: outcome.report.skipped_disappeared,
+        skipped_non_utf8: outcome.report.skipped_non_utf8,
     })
     .map_err(|error| format!("{error:#}"))
 }
@@ -1026,6 +1054,7 @@ impl App {
             gate: SearchGate::default(),
             search_cancel: None,
             searching: false,
+            search_deadline: None,
             results: None,
             selected: None,
             selected_app: None,
@@ -1342,6 +1371,7 @@ impl App {
             cancel.store(true, Ordering::Relaxed);
         }
         self.searching = false;
+        self.search_deadline = None;
     }
 
     fn activity_job(&mut self, ctx: &egui::Context, edit: Option<activity::Edit>) {
@@ -1452,7 +1482,7 @@ impl App {
                 + if immediate {
                     Duration::ZERO
                 } else {
-                    Duration::from_millis(3)
+                    Duration::from_millis(85)
                 }
         });
     }
@@ -1500,7 +1530,7 @@ impl App {
         let epoch = self.gate.epoch;
         let query = self
             .filter
-            .query(&apply_smart_mode(&self.query, self.smart_mode));
+            .query(&filename_query(&self.query, self.smart_mode));
         let sort = (self.view == View::Main).then_some(self.sort).flatten();
         let options = SearchOptions {
             limit: if self.view == View::Quick {
@@ -1514,6 +1544,8 @@ impl App {
         let cancel = Arc::new(AtomicBool::new(false));
         self.search_cancel = Some(cancel.clone());
         self.searching = true;
+        self.search_deadline =
+            Some(Instant::now() + Duration::from_millis(options.time_budget_ms + 3000));
         self.search_error = None;
         self.results = None;
         self.selected = None;
@@ -1527,6 +1559,7 @@ impl App {
             .unwrap_or(0);
         let boosts = self.activity.frecency_boosts(now);
         std::thread::spawn(move || {
+            let started = Instant::now();
             let result = (|| -> Result<SearchResponse> {
                 let current_settings = operations::load_settings(&dir)?;
                 let current_token = current_settings.scope_token()?;
@@ -1584,6 +1617,12 @@ impl App {
             })()
             .map_err(|e| format!("{e:#}"));
             if !cancel.load(Ordering::Relaxed) {
+                let elapsed = started.elapsed().as_millis() as u64;
+                if result.is_err() {
+                    runtime_log::event(runtime_log::Event::SearchFailed, [elapsed, 0, 0]);
+                } else if elapsed >= 500 {
+                    runtime_log::event(runtime_log::Event::SearchSlow, [elapsed, 0, 0]);
+                }
                 send(
                     &tx,
                     &ctx,
@@ -1724,8 +1763,17 @@ impl App {
         let ctx = ctx.clone();
         let (request, epoch) = (self.gate.request, self.gate.epoch);
         std::thread::spawn(move || {
-            let result =
-                execute_result_action(&dir, &index, &hit, action).map_err(|e| format!("{e:#}"));
+            let result = execute_result_action(&dir, &index, &hit, action).map_err(|e| {
+                if e.chain().any(|source| {
+                    source
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                }) {
+                    "文件已删除或移动，请重新搜索或补扫所在目录。".to_owned()
+                } else {
+                    format!("{e:#}")
+                }
+            });
             send(
                 &tx,
                 &ctx,
@@ -1806,6 +1854,7 @@ impl App {
                 } if self.gate.accepts(request, epoch) => {
                     self.searching = false;
                     self.search_cancel = None;
+                    self.search_deadline = None;
                     match result {
                         Ok(response) => {
                             let key = self
@@ -1843,11 +1892,23 @@ impl App {
                     self.scan_cancel = None;
                     self.scan_progress = None;
                     self.scan_started = None;
+                    if let Ok(summary) = &result {
+                        runtime_log::event(
+                            runtime_log::Event::ScanFinished,
+                            [
+                                summary.indexed as u64,
+                                summary.skipped_disappeared,
+                                summary.skipped_non_utf8,
+                            ],
+                        );
+                    } else {
+                        runtime_log::event(runtime_log::Event::ScanFailed, [0; 3]);
+                    }
                     match result {
                         Ok(summary) if summary.published && summary.coverage_complete => {
                             self.reload(ctx, false);
                             let message = format!(
-                                "{}：{} 项，耗时 {:.1} 秒，按策略跳过 {} 项。",
+                                "{}：{} 项，耗时 {:.1} 秒，按策略跳过 {} 项。{}",
                                 if summary.targeted {
                                     "指定目录已刷新"
                                 } else {
@@ -1855,7 +1916,8 @@ impl App {
                                 },
                                 summary.indexed,
                                 summary.elapsed_ms / 1000.0,
-                                summary.skipped
+                                summary.skipped,
+                                summary.skipped_notice()
                             );
                             self.notice = Some(match summary.durability_warning {
                                 Some(warning) => {
@@ -1867,24 +1929,26 @@ impl App {
                         Ok(summary) if summary.published => {
                             self.reload(ctx, false);
                             self.notice = Some(format!(
-                                "{}，已发布的 {} 项仍可搜索，收录范围尚未覆盖完整。",
+                                "{}，已发布的 {} 项仍可搜索，收录范围尚未覆盖完整。{}",
                                 if summary.cancelled {
                                     "扫描已取消"
                                 } else {
                                     "扫描未完整完成"
                                 },
                                 summary.indexed,
+                                summary.skipped_notice(),
                             ));
                             if !summary.errors.is_empty() {
                                 self.error = Some(summary.errors.join("\n"));
                             }
                         }
                         Ok(summary) => {
-                            self.notice = Some(if summary.cancelled {
-                                "扫描已取消，未替换已保存的索引。若范围已更改，请重新扫描。".into()
+                            let status = if summary.cancelled {
+                                "扫描已取消，未替换已保存的索引。若范围已更改，请重新扫描。"
                             } else {
-                                "本次扫描未覆盖完整，仍保留原索引。可在侧栏选“补扫单个目录”刷新需要的收录目录。".into()
-                            });
+                                "本次扫描未覆盖完整，仍保留原索引。可在侧栏选“补扫单个目录”刷新需要的收录目录。"
+                            };
+                            self.notice = Some(format!("{status}{}", summary.skipped_notice()));
                             if !summary.errors.is_empty() {
                                 self.error = Some(summary.errors.join("\n"));
                             }
@@ -1951,7 +2015,10 @@ impl App {
                     self.opening = false;
                     if self.gate.accepts(request, epoch) {
                         match result {
-                            Err(error) => self.error = Some(format!("操作未完成：{error}")),
+                            Err(error) => {
+                                runtime_log::event(runtime_log::Event::ResultActionFailed, [0; 3]);
+                                self.error = Some(format!("操作未完成：{error}"));
+                            }
                             Ok(ActionOutcome::Opened) if self.view == View::Quick => {
                                 self.request_close(ctx)
                             }
@@ -2238,7 +2305,10 @@ impl App {
     }
 
     fn run_body_search(&mut self, ctx: &egui::Context) {
-        let query = self.query.trim();
+        if self.ime_composing {
+            return;
+        }
+        let (query, extension) = split_extension_hint(self.query.trim());
         // 显式字段、通配符和布尔表达式保留文件名查询语义。
         if self.external_only()
             || self.filter == Filter::Folders
@@ -2251,11 +2321,24 @@ impl App {
             return;
         }
         if let Some(settings) = self.settings.as_ref().filter(|s| s.content_enabled) {
+            let mut filter = self.filter.body_extensions();
+            if let Some(extension) = extension {
+                if filter.as_ref().is_some_and(|rule| {
+                    rule.extensions.iter().any(|item| item == &extension) == rule.exclude
+                }) {
+                    self.content.clear_search();
+                    return;
+                }
+                filter = Some(xs_content::ExtensionFilter {
+                    extensions: vec![extension],
+                    exclude: false,
+                });
+            }
             self.content.start(
                 query.to_owned(),
                 &self.data_dir,
                 ctx,
-                self.filter.body_extensions(),
+                filter,
                 self.view == View::Quick,
                 settings.semantic_enabled,
             );
@@ -2323,7 +2406,7 @@ impl App {
         }
     }
 
-    fn quick_panel(&mut self, ctx: &egui::Context, ime_active: bool) {
+    fn quick_panel(&mut self, ctx: &egui::Context, ime_active: bool, ime_committed: bool) {
         let (down, up, enter, escape) = if ime_active {
             (false, false, false, false)
         } else {
@@ -2456,9 +2539,6 @@ impl App {
                     edit.request_focus();
                 }
                 changed = edit.changed();
-                if changed {
-                    self.content.clear_search();
-                }
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     for filter in Filter::OPTIONS {
@@ -2672,7 +2752,7 @@ impl App {
         if let Some(path) = open_recent.filter(|_| !changed) {
             self.open_recent(&path, ctx);
         }
-        if changed {
+        if !self.ime_composing && (changed || ime_committed) {
             self.query_edited();
             self.schedule_search(false);
         } else if enter && !self.query.trim().is_empty() {
@@ -2732,7 +2812,7 @@ impl App {
         }
     }
 
-    fn search_bar(&mut self, ctx: &egui::Context) {
+    fn search_bar(&mut self, ctx: &egui::Context, ime_active: bool, ime_committed: bool) {
         egui::TopBottomPanel::top("search_bar")
             .frame(
                 egui::Frame::new()
@@ -2766,7 +2846,10 @@ impl App {
                                 self.focus_query = false;
                                 edit.request_focus();
                             }
-                            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            if !ime_active
+                                && edit.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
                                 immediate = true;
                                 edit.request_focus();
                             }
@@ -2784,6 +2867,8 @@ impl App {
                         immediate = true;
                     }
                 });
+                let changed = !self.ime_composing && (changed || ime_committed);
+                let immediate = immediate && !self.ime_composing;
                 if changed {
                     self.query_edited();
                 }
@@ -2839,8 +2924,8 @@ impl App {
             if self.show_help {
                 ui.add_space(12.0);
                 egui::Frame::new().fill(BACKGROUND).corner_radius(8).inner_margin(12).show(ui, |ui| {
-                    ui.label(RichText::new("例：报告　ext:pdf　path:项目　pinyin:baogao　app:记事本　bm:Rust　git:项目").size(12.0));
-                    ui.label(RichText::new("空格组合条件，| 表示或，! 排除，< > 分组。").small().color(MUTED));
+                    ui.label(RichText::new("动议 2026 pdf　·　同时匹配动议和 2026，限定 PDF").size(12.0));
+                    ui.label(RichText::new("空格组合条件，| 表示或，! 排除，< > 分组。也可用 ext:pdf 明确限定后缀。").small().color(MUTED));
                 });
             }
             if !self.cjk_font { ui.colored_label(ERROR, "缺少中文字体。请修复安装，或通过 --font 指定本地字体。"); }
@@ -3779,9 +3864,26 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.messages(ctx);
+        if self
+            .search_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.cancel_query();
+            self.gate.next();
+            self.search_error = Some("本次文件名查询超时，可增加关键词后重试。".into());
+            runtime_log::event(runtime_log::Event::SearchTimeout, [0; 3]);
+        }
         #[cfg(target_os = "linux")]
         self.linux_tray_update(ctx);
-        if self.search_due.is_some_and(|due| Instant::now() >= due) && !self.loading {
+        let ime_active = self.ime_active_this_frame(ctx);
+        let ime_committed = ctx.input(|input| {
+            input
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Ime(egui::ImeEvent::Commit(_))))
+        });
+        if self.search_due.is_some_and(|due| Instant::now() >= due) && !self.loading && !ime_active
+        {
             self.run_search(ctx);
         }
         self.desktop_messages(ctx);
@@ -3813,12 +3915,11 @@ impl eframe::App for App {
                 ctx.request_repaint_after(Duration::from_millis(32));
             }
         }
-        let ime_active = self.ime_active_this_frame(ctx);
         match self.view {
             View::Main => {
                 self.header(ctx);
                 self.footer(ctx);
-                self.search_bar(ctx);
+                self.search_bar(ctx, ime_active, ime_committed);
                 self.sidebar(ctx);
                 self.main_panel(ctx);
                 self.activity_panel(ctx);
@@ -3843,13 +3944,13 @@ impl eframe::App for App {
                     self.scan(ctx);
                 }
             }
-            View::Quick => self.quick_panel(ctx, ime_active),
+            View::Quick => self.quick_panel(ctx, ime_active, ime_committed),
         }
         if self.loading
             || self.searching
             || self.scan_cancel.is_some()
             || self.saving
-            || self.search_due.is_some()
+            || (self.search_due.is_some() && !self.ime_composing)
             || self.smoke_test
         {
             let delay = self.search_due.map_or(Duration::from_millis(50), |due| {
@@ -4413,6 +4514,41 @@ fn pick_local_folder() -> Option<String> {
     }
 }
 
+fn split_extension_hint(query: &str) -> (&str, Option<String>) {
+    // 只在简单的多词搜索中把末尾的常见后缀解释为文件类型。
+    if query.starts_with('-')
+        || query.contains([':', '：', '|', '!', '<', '>', '*', '?', '"', '/', '\\'])
+    {
+        return (query, None);
+    }
+    let Some((words, last)) = query.rsplit_once(char::is_whitespace) else {
+        return (query, None);
+    };
+    let extension = last.trim_start_matches('.').to_ascii_lowercase();
+    if words.split_whitespace().any(|word| {
+        word.starts_with('-') || matches!(word.to_ascii_uppercase().as_str(), "AND" | "OR" | "NOT")
+    }) {
+        return (query, None);
+    }
+    let known = ["doc", "pic", "audio", "video", "archive"]
+        .into_iter()
+        .filter_map(xs_query::category_extensions)
+        .any(|extensions| extensions.contains(&extension.as_str()));
+    if known && !words.trim().is_empty() {
+        (words.trim_end(), Some(extension))
+    } else {
+        (query, None)
+    }
+}
+
+fn filename_query(query: &str, smart_mode: bool) -> String {
+    let (words, extension) = split_extension_hint(query.trim());
+    match extension {
+        Some(extension) => format!("{words} ext:{extension}"),
+        None => apply_smart_mode(words, smart_mode),
+    }
+}
+
 fn apply_smart_mode(query: &str, smart_mode: bool) -> String {
     let trimmed = query.trim();
     if !smart_mode
@@ -4552,6 +4688,7 @@ fn run_renderer(mut args: Args) -> Result<()> {
                 }
             }
             let app = App::new(cc, args, queries, font, color_icon);
+            runtime_log::event(runtime_log::Event::WindowReady, [0; 3]);
             #[cfg(target_os = "linux")]
             let app = {
                 let mut app = app;
@@ -4579,6 +4716,7 @@ fn main() -> Result<()> {
         }
     }
     let args = Args::parse()?;
+    runtime_log::init(&args.data_dir);
     #[cfg(target_os = "linux")]
     if !args.smoke_test
         && args.mode == DesktopMode::Default
@@ -4589,6 +4727,7 @@ fn main() -> Result<()> {
         }
     }
     let mode = args.mode;
+    let log_profile = args.data_dir.clone();
     #[cfg(windows)]
     if !args.smoke_test && matches!(mode, DesktopMode::Default | DesktopMode::Background) {
         let result = desktop::windows::run(
@@ -4599,6 +4738,7 @@ fn main() -> Result<()> {
             mode == DesktopMode::Background,
         );
         if let Err(error) = &result {
+            runtime_log::startup_failed(&log_profile);
             desktop::windows::show_error(&format!("{error:#}"));
         }
         return result;
@@ -4609,6 +4749,9 @@ fn main() -> Result<()> {
         "当前平台不支持寻枢托盘常驻模式，请直接打开窗口"
     );
     let result = run_renderer(args);
+    if result.is_err() {
+        runtime_log::startup_failed(&log_profile);
+    }
     if mode == DesktopMode::Renderer {
         if let Err(error) = &result {
             let mut message = format!("{error:#}");
@@ -4834,6 +4977,46 @@ mod tests {
         wizard.toggle_volume("/synthetic/disk_d", false);
         assert!(wizard.roots.is_empty());
     }
+    #[test]
+    fn combined_filename_terms_require_all_words_and_the_requested_extension() {
+        use xs_core::index::{FileRecord, IndexBuilder};
+
+        let mut builder = IndexBuilder::default();
+        for name in [
+            "2026年-正式动议.PDF",
+            "动议2025.pdf",
+            "动议2026.docx",
+            "PDF动议2026.txt",
+        ] {
+            builder
+                .add(FileRecord {
+                    path: format!("/synthetic/{name}"),
+                    size: 0,
+                    modified: 0,
+                    is_dir: false,
+                    source: "local".into(),
+                })
+                .unwrap();
+        }
+        let index = builder.finish(1).unwrap();
+        for input in ["动议 2026 pdf", "2026\u{3000}动议 .PDF"] {
+            let query = Filter::Documents.query(&filename_query(input, true));
+            let result = index
+                .search(&query, &SearchOptions::default(), None)
+                .unwrap();
+            assert_eq!(result.results.len(), 1);
+            assert_eq!(result.results[0].name, "2026年-正式动议.PDF");
+        }
+        for query in [
+            "动议 ext:pdf",
+            "\"会议 纪要\" pdf",
+            "动议 | pdf",
+            "动议 -副本 pdf",
+        ] {
+            assert_eq!(filename_query(query, false), query);
+        }
+    }
+
     #[test]
     fn smart_mode_wraps_plain_ascii_without_touching_explicit_syntax() {
         assert_eq!(apply_smart_mode("xssj", true), "smart:xssj");

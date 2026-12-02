@@ -50,6 +50,8 @@ pub struct ScanReport {
     pub errors: Vec<ScanError>,
     pub skipped_links: u64,
     pub skipped_non_utf8: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped_disappeared: u64,
     pub skipped_mounts: u64,
     pub skipped_excluded: u64,
     pub skipped_special: u64,
@@ -70,6 +72,17 @@ pub struct NativeCheckpoint {
     pub cursor: i64,
 }
 impl ScanReport {
+    fn child_error(&mut self, path: &Path, error: PlatformError) {
+        // 目录枚举后条目可能已被应用删除或改名，根目录错误仍按覆盖失败处理。
+        if matches!(&error, PlatformError::Io { source, .. }
+            if source.kind() == std::io::ErrorKind::NotFound)
+        {
+            self.skipped_disappeared += 1;
+        } else {
+            self.error(path, error);
+        }
+    }
+
     fn error(&mut self, path: &Path, error: PlatformError) {
         let kind = match &error {
             PlatformError::Io { source, .. } => format!("{:?}", source.kind()),
@@ -82,6 +95,32 @@ impl ScanReport {
             message: error.to_string(),
         });
         self.complete = false;
+    }
+}
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+
+    #[test]
+    fn a_vanished_child_is_skipped_but_root_and_permission_failures_are_reported() {
+        let path = Path::new("fixture");
+        let error = |kind| crate::local::io_error(path, std::io::Error::from(kind));
+        let mut report = ScanReport {
+            complete: true,
+            ..Default::default()
+        };
+        report.child_error(path, error(std::io::ErrorKind::NotFound));
+        assert_eq!(report.skipped_disappeared, 1);
+        assert!(report.complete);
+        report.child_error(path, error(std::io::ErrorKind::PermissionDenied));
+        report.error(path, error(std::io::ErrorKind::NotFound));
+        assert!(!report.complete);
+        assert_eq!(report.errors.len(), 2);
     }
 }
 /// Metadata-only traversal of explicitly configured filename scopes.
@@ -479,7 +518,7 @@ mod implementation {
                         }
                         Ok(Child::Node(n)) => n,
                         Err(e) => {
-                            report.error(&path, e);
+                            report.child_error(&path, e);
                             notify(&path, state, report, progress, output)?;
                             continue;
                         }
@@ -862,7 +901,7 @@ mod implementation {
                         continue;
                     }
                     Err(e) => {
-                        report.error(&path, e);
+                        report.child_error(&path, e);
                         continue;
                     }
                 };
