@@ -275,7 +275,7 @@ impl App {
                             let edit = ui.add_sized(
                                 [(width - 182.0).max(160.0), 26.0],
                                 egui::TextEdit::singleline(&mut self.query)
-                                    .id_salt("main_query")
+                                    .id(query_input_id(View::Main))
                                     .font(FontId::proportional(19.0))
                                     .hint_text("搜索文件名、正文或路径")
                                     .frame(false),
@@ -319,6 +319,7 @@ impl App {
                 if changed || immediate {
                     self.schedule_search(immediate);
                 }
+                self.filter_chip(ui);
             });
     }
 
@@ -590,6 +591,8 @@ impl App {
             );
         }
         let mut action = None;
+        #[cfg(windows)]
+        let mut native_menu = None;
         let mut selected = self.selected;
         let mut toggle_group = None;
         #[cfg(windows)]
@@ -638,15 +641,23 @@ impl App {
                             action = Some(ResultAction::Open);
                         }
                     }
-                    response.context_menu(|ui| {
-                        ui.add_enabled_ui(!self.opening, |ui| {
-                            if let Some(next) = result_actions(ui, hit, true) {
-                                selected = Some(row);
-                                action = Some(next);
-                                ui.close();
-                            }
+                    if cfg!(windows) && hit.source == "local" {
+                        #[cfg(windows)]
+                        if response.secondary_clicked() {
+                            selected = Some(row);
+                            native_menu = Some(row);
+                        }
+                    } else {
+                        response.context_menu(|ui| {
+                            ui.add_enabled_ui(!self.opening, |ui| {
+                                if let Some(next) = result_actions(ui, hit, true) {
+                                    selected = Some(row);
+                                    action = Some(next);
+                                    ui.close();
+                                }
+                            });
                         });
-                    });
+                    }
                     let chosen = selected == Some(row);
                     ui.painter().rect_filled(
                         rect.shrink2(Vec2::new(0.0, 2.0)),
@@ -892,6 +903,11 @@ impl App {
                         .color(MUTED),
                 );
             }
+        }
+        #[cfg(windows)]
+        if let Some(row) = native_menu {
+            self.native_file_menu(row);
+            return;
         }
         #[cfg(windows)]
         if let Some(row) = dragged {

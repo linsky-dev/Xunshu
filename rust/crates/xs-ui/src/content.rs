@@ -31,6 +31,21 @@ struct Validation {
     receiver: Receiver<bool>,
 }
 
+struct DocumentPreview {
+    response: Arc<SearchResponse>,
+    row: usize,
+    cancel: Arc<AtomicBool>,
+    receiver: Receiver<Result<Vec<ContentHit>, String>>,
+    result: Option<Result<Vec<ContentHit>, String>>,
+    at: usize,
+}
+
+impl Drop for DocumentPreview {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
 impl Validation {
     fn poll(&self, now: Instant) -> Option<bool> {
         if now >= self.deadline {
@@ -259,6 +274,8 @@ pub struct Pane {
     refinement_error: Option<String>,
     results: Option<Arc<SearchResponse>>,
     keyboard_row: Option<usize>,
+    document_preview: Option<DocumentPreview>,
+    preview_open: bool,
     notice: Option<String>,
     error: Option<String>,
     build: Option<(Arc<AtomicBool>, Receiver<BuildResult>)>,
@@ -311,6 +328,8 @@ impl Pane {
     }
 
     pub fn release(&mut self) {
+        self.document_preview = None;
+        self.preview_open = false;
         self.client = None;
         self.active = None;
         self.pending = None;
@@ -826,6 +845,8 @@ impl Pane {
     }
 
     pub fn clear_search(&mut self) {
+        self.document_preview = None;
+        self.preview_open = false;
         if let (Some(request_id), Some(client)) = (
             self.active
                 .filter(|(id, _)| *id == self.id)
@@ -994,7 +1015,162 @@ impl Pane {
     }
 
     pub fn select_row(&mut self, row: Option<usize>) {
+        if row != self.keyboard_row {
+            self.document_preview = None;
+            self.preview_open = false;
+        }
         self.keyboard_row = row;
+    }
+
+    pub fn inline_preview(&mut self, ui: &mut egui::Ui, profile: &Path) -> bool {
+        let (Some(response), Some(row)) = (self.results.as_ref(), self.keyboard_row) else {
+            self.document_preview = None;
+            return false;
+        };
+        let Some(hit) = response.hits.get(row) else {
+            return false;
+        };
+        if self
+            .document_preview
+            .as_ref()
+            .is_none_or(|job| job.row != row || !Arc::ptr_eq(response, &job.response))
+        {
+            let profile = profile.to_path_buf();
+            let query = self.query.clone();
+            let ctx = ui.ctx().clone();
+            let response = Arc::clone(response);
+            let task_response = Arc::clone(&response);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let task_cancel = Arc::clone(&cancel);
+            let (sender, receiver) = mpsc::channel();
+            thread::spawn(move || {
+                let result = xs_content::preview_matches(
+                    &profile,
+                    &task_response,
+                    row,
+                    &query,
+                    &task_cancel,
+                );
+                let _ = sender.send(result.map_err(|error| format!("{error:#}")));
+                ctx.request_repaint();
+            });
+            self.document_preview = Some(DocumentPreview {
+                response,
+                row,
+                cancel,
+                receiver,
+                result: None,
+                at: 0,
+            });
+        }
+        let preview_state = self
+            .document_preview
+            .as_mut()
+            .expect("正文预览任务已初始化");
+        if preview_state.result.is_none() {
+            preview_state.result = match preview_state.receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => Some(Err("正文预览任务已中断".into())),
+                Err(TryRecvError::Empty) => None,
+            };
+        }
+        let current = match &preview_state.result {
+            Some(Ok(matches)) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "命中 {}/{} 段",
+                            preview_state.at + 1,
+                            matches.len()
+                        ))
+                        .small()
+                        .color(MUTED),
+                    );
+                    if ui
+                        .add_enabled(preview_state.at > 0, egui::Button::new("上一处").small())
+                        .clicked()
+                    {
+                        preview_state.at -= 1;
+                    }
+                    if ui
+                        .add_enabled(
+                            preview_state.at + 1 < matches.len(),
+                            egui::Button::new("下一处").small(),
+                        )
+                        .clicked()
+                    {
+                        preview_state.at += 1;
+                    }
+                });
+                egui::ComboBox::from_id_salt("match_location")
+                    .selected_text(location(&matches[preview_state.at].location))
+                    .show_ui(ui, |ui| {
+                        for (index, candidate) in matches.iter().enumerate() {
+                            ui.selectable_value(
+                                &mut preview_state.at,
+                                index,
+                                location(&candidate.location),
+                            );
+                        }
+                    });
+                &matches[preview_state.at]
+            }
+            Some(Err(error)) => {
+                ui.colored_label(ERROR, error);
+                return true;
+            }
+            None => {
+                ui.spinner();
+                hit
+            }
+        };
+        ui.label(
+            RichText::new(
+                Path::new(&current.path)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy(),
+            )
+            .small()
+            .strong()
+            .color(ACCENT),
+        );
+        egui::ScrollArea::vertical()
+            .id_salt("body_preview_passage")
+            .max_height(180.0)
+            .show(ui, |ui| {
+                ui.add(egui::Label::new(preview(current)).wrap());
+            });
+        if ui.small_button("复制本段").clicked() {
+            if let Err(error) = xs_content::validate_response(profile, response) {
+                self.error = Some(format!("{error:#}"));
+            } else {
+                ui.ctx().copy_text(current.snippet.clone());
+            }
+        }
+        true
+    }
+
+    pub fn open_document_preview(&mut self) {
+        self.preview_open = self.keyboard_row.is_some();
+    }
+
+    pub fn preview_window(&mut self, ctx: &egui::Context, profile: &Path) {
+        if !self.preview_open {
+            return;
+        }
+        if self.keyboard_row.is_none() || self.results.is_none() {
+            self.preview_open = false;
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("正文命中预览")
+            .open(&mut open)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                self.inline_preview(ui, profile);
+            });
+        self.preview_open = open;
     }
 
     pub fn selected_path(&self) -> Option<&str> {

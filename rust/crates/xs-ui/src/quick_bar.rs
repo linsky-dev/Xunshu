@@ -86,6 +86,8 @@ impl App {
         let mut changed = false;
         let mut launch_app_row = None;
         let mut open_connector_row = None;
+        #[cfg(windows)]
+        let mut native_menu = None;
         let external_only = self.external_only();
         let app_hits = self.matching_apps();
         let connector_hits = self.matching_connectors();
@@ -134,7 +136,7 @@ impl App {
                 let edit = ui.add_sized(
                     [ui.available_width(), 38.0],
                     egui::TextEdit::singleline(&mut self.query)
-                        .id_salt("quick_query")
+                        .id(query_input_id(View::Quick))
                         .font(FontId::proportional(18.0))
                         .hint_text("搜索文件名、正文或应用"),
                 );
@@ -143,6 +145,7 @@ impl App {
                     edit.request_focus();
                 }
                 changed = edit.changed();
+                self.filter_chip(ui);
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     for filter in Filter::OPTIONS {
@@ -354,6 +357,14 @@ impl App {
                                         self.selected_connector = None;
                                         open = true;
                                     }
+                                    #[cfg(windows)]
+                                    if hit.source == "local" && response.secondary_clicked() {
+                                        self.content.select_row(None);
+                                        selected = Some(row);
+                                        self.selected_app = None;
+                                        self.selected_connector = None;
+                                        native_menu = Some(row);
+                                    }
                                     if selected == Some(row) && (down || up) {
                                         response.scroll_to_me(None);
                                     }
@@ -373,6 +384,11 @@ impl App {
                     }
                 }
             });
+        #[cfg(windows)]
+        if let Some(row) = native_menu.filter(|_| !changed) {
+            self.native_file_menu(row);
+            return;
+        }
         if let Some(path) = open_recent.filter(|_| !changed) {
             self.open_recent(&path, ctx);
         }

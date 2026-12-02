@@ -885,6 +885,74 @@ struct Token {
     end: usize,
 }
 
+/// 保留所选文档的页／段落顺序。语义独有命中沿用原邻近段落。
+pub fn preview_matches(
+    dir: &Path,
+    response: &SearchResponse,
+    row: usize,
+    query: &str,
+    cancel: &AtomicBool,
+) -> Result<Vec<ContentHit>> {
+    const LIMIT: usize = 200;
+    let hit = response
+        .hits
+        .get(row)
+        .context("正文结果已更新，请重新选择")?;
+    crate::validate_response(dir, response)?;
+    let terms = Terms::parse(query)?;
+    let snapshot = OpenSnapshot::open(&dir.join(CONTENT_DB))?;
+    ensure!(
+        snapshot.stamp.publication == response.catalog_revision
+            && snapshot.stamp.base == response.catalog_base_revision
+            && snapshot.head.generation == response.generation,
+        "正文索引已更新，请重新搜索"
+    );
+    let loaded = load_db(snapshot, cancel, false)?;
+    let path = &hit.path;
+    let (sql, number) = match terms.document_number.as_ref() {
+        Some(number) => (
+            "SELECT s.location,s.body FROM documents d JOIN segments s ON d.id=s.doc
+             WHERE d.path=?1 AND EXISTS (SELECT 1 FROM document_numbers n
+               WHERE n.segment=s.id AND n.year=?2 AND n.serial=?3 AND (?4='' OR n.agency=?4))
+             ORDER BY s.id LIMIT ?5",
+            Some(number),
+        ),
+        None => (
+            "SELECT s.location,s.body FROM documents d JOIN segments s ON d.id=s.doc
+             JOIN terms ON terms.rowid=s.id WHERE d.path=?1 AND terms MATCH ?2
+             ORDER BY s.id LIMIT ?3",
+            None,
+        ),
+    };
+    let mut statement = loaded.connection.prepare(sql)?;
+    let mut rows = match number {
+        Some(n) => statement.query(params![path, n.year, n.serial, n.agency, LIMIT])?,
+        None => statement.query(params![path, terms.expression, LIMIT])?,
+    };
+    let mut previews = Vec::new();
+    while let Some(result) = rows.next()? {
+        ensure!(!cancel.load(Ordering::Acquire), "正文预览已取消");
+        let body: String = result.get(1)?;
+        let (snippet, highlights) = terms.snippet(&body);
+        previews.push(ContentHit {
+            location: serde_json::from_str(&result.get::<_, String>(0)?)?,
+            snippet,
+            highlights,
+            evidence: if number.is_some() {
+                MatchEvidence::DocumentNumber
+            } else {
+                MatchEvidence::Lexical
+            },
+            ..hit.clone()
+        });
+    }
+    if previews.is_empty() {
+        previews.push(hit.clone());
+    }
+    crate::validate_response(dir, response)?;
+    Ok(previews)
+}
+
 fn is_han(c: char) -> bool {
     matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'
         | '\u{20000}'..='\u{2ffff}' | '\u{30000}'..='\u{323af}')

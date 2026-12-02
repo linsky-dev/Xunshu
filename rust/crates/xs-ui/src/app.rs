@@ -695,6 +695,7 @@ struct App {
     host_manages_body: bool,
     content: content::Pane,
     basket: crate::basket_ui::Basket,
+    action_row: Option<usize>,
     close_after_content: bool,
     content_smoke_since: Option<Instant>,
     #[cfg(windows)]
@@ -1128,6 +1129,7 @@ impl App {
             host_manages_body: cfg!(windows) && args.mode == DesktopMode::Renderer,
             content: content::Pane::default(),
             basket: crate::basket_ui::Basket::default(),
+            action_row: None,
             close_after_content: false,
             content_smoke_since: None,
             #[cfg(windows)]
@@ -1151,6 +1153,7 @@ impl App {
     fn query_edited(&mut self) {
         desktop::limit_query(&mut self.query);
         self.expanded_versions.clear();
+        self.action_row = None;
         self.emit_desktop(&RendererMessage::Query {
             view: self.view,
             query: self.query.clone(),
@@ -2113,7 +2116,7 @@ impl App {
             self.content.clear_search();
             return;
         }
-        let (query, extension) = split_extension_hint(self.query.trim());
+        let (query, extension) = body_terms(&self.query);
         if let Some(settings) = self.settings.as_ref().filter(|s| s.content_enabled) {
             let mut filter = self.filter.body_extensions();
             if let Some(extension) = extension {
@@ -2142,7 +2145,7 @@ impl App {
     }
 
     fn can_search_body(&self) -> bool {
-        let query = self.query.trim();
+        let (query, _) = body_terms(&self.query);
         // 显式字段、通配符和布尔表达式保留文件名查询语义。
         !self.external_only()
             && self.filter != Filter::Folders
@@ -2172,10 +2175,28 @@ impl App {
             }
         }
         let before = self.content.selected_row();
-        if let Some(path) =
-            self.content
-                .combined_results(ui, &self.data_dir, quick, &mut self.basket)
-        {
+        let open = if !quick && before.is_some() && ui.available_width() >= 790.0 {
+            let mut open = None;
+            ui.columns(2, |columns| {
+                open = self.content.combined_results(
+                    &mut columns[0],
+                    &self.data_dir,
+                    quick,
+                    &mut self.basket,
+                );
+                self.content.inline_preview(&mut columns[1], &self.data_dir);
+            });
+            open
+        } else {
+            let open = self
+                .content
+                .combined_results(ui, &self.data_dir, quick, &mut self.basket);
+            if !quick && self.content.selected_row().is_some() {
+                self.content.inline_preview(ui, &self.data_dir);
+            }
+            open
+        };
+        if let Some(path) = open {
             self.open_body_result(&path, ui.ctx());
         }
         if self.content.selected_row() != before && self.content.selected_row().is_some() {
@@ -2547,6 +2568,7 @@ impl eframe::App for App {
         {
             self.basket.close();
         }
+        self.action_keys(ctx, ime_active);
         if !self.host_manages_body
             && !self.smoke_test
             && !self.close_after_content
@@ -2647,6 +2669,8 @@ impl eframe::App for App {
         }
         self.compliance.show(ctx, &self.data_dir);
         self.basket.show(ctx, &self.data_dir);
+        self.palette(ctx);
+        self.content.preview_window(ctx, &self.data_dir);
         if self.loading
             || self.searching
             || self.scan_cancel.is_some()
@@ -2790,6 +2814,16 @@ fn pick_local_folder() -> Option<String> {
     {
         None
     }
+}
+
+fn body_terms(input: &str) -> (&str, Option<String>) {
+    let query = input.trim();
+    if let Some((plain, extension)) = query.rsplit_once(" ext:") {
+        if matches!(extension, "pdf" | "ofd") {
+            return (plain.trim_end(), Some(extension.to_owned()));
+        }
+    }
+    split_extension_hint(query)
 }
 
 fn split_extension_hint(query: &str) -> (&str, Option<String>) {

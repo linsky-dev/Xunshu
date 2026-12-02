@@ -1264,6 +1264,145 @@ pub fn drag_local_file(window: HWND, path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn show_file_menu(
+    window: HWND,
+    path: &Path,
+    revalidate: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    use windows::{
+        core::{Interface, PCSTR, PCWSTR},
+        Win32::{
+            Foundation::{
+                HWND as ShellWindow, LPARAM as ShellLparam, LRESULT as ShellResult,
+                WPARAM as ShellWparam,
+            },
+            System::{
+                Com::IBindCtx,
+                Ole::{OleInitialize, OleUninitialize},
+            },
+            UI::{
+                Shell::{
+                    BHID_SFUIObject, IContextMenu, IContextMenu2, IContextMenu3, IShellItem,
+                    SHCreateItemFromParsingName, CMF_NORMAL, CMINVOKECOMMANDINFO,
+                },
+                WindowsAndMessaging::HMENU as ShellMenu,
+            },
+        },
+    };
+
+    enum MenuMessages {
+        V3(IContextMenu3),
+        V2(IContextMenu2),
+    }
+
+    unsafe extern "system" fn menu_proc(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _: usize,
+        data: usize,
+    ) -> LRESULT {
+        if matches!(
+            message,
+            WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR
+        ) {
+            // 子类化只在同步 TrackPopupMenu 的调用期间持有此引用。
+            let handler = unsafe { &*(data as *const MenuMessages) };
+            let (wparam, lparam) = (ShellWparam(wparam), ShellLparam(lparam));
+            match handler {
+                MenuMessages::V3(handler) => {
+                    let mut result = ShellResult(0);
+                    if unsafe { handler.HandleMenuMsg2(message, wparam, lparam, Some(&mut result)) }
+                        .is_ok()
+                    {
+                        return result.0;
+                    }
+                }
+                MenuMessages::V2(handler)
+                    if message != WM_MENUCHAR
+                        && unsafe { handler.HandleMenuMsg(message, wparam, lparam) }.is_ok() =>
+                {
+                    return 0;
+                }
+                _ => {}
+            }
+        }
+        unsafe { DefSubclassProc(window, message, wparam, lparam) }
+    }
+
+    struct OleContext;
+    impl Drop for OleContext {
+        fn drop(&mut self) {
+            unsafe { OleUninitialize() };
+        }
+    }
+    struct MenuHandle(HMENU);
+    impl Drop for MenuHandle {
+        fn drop(&mut self) {
+            unsafe { DestroyMenu(self.0) };
+        }
+    }
+
+    unsafe { OleInitialize(None) }.context("无法初始化系统菜单")?;
+    let _ole = OleContext;
+    let wide_path = wide(path.as_os_str());
+    let item: IShellItem =
+        unsafe { SHCreateItemFromParsingName(PCWSTR(wide_path.as_ptr()), None::<&IBindCtx>) }?;
+    let commands: IContextMenu = unsafe { item.BindToHandler(None::<&IBindCtx>, &BHID_SFUIObject) }
+        .context("系统未提供该文件的右键菜单")?;
+    let menu = MenuHandle(unsafe { CreatePopupMenu() });
+    ensure!(!menu.0.is_null(), "无法创建系统右键菜单");
+    const FIRST: u32 = 1;
+    const LAST: u32 = 0x5fff;
+    unsafe { commands.QueryContextMenu(ShellMenu(menu.0), 0, FIRST, LAST, CMF_NORMAL) }.ok()?;
+    let handler = commands
+        .cast::<IContextMenu3>()
+        .map(MenuMessages::V3)
+        .or_else(|_| commands.cast::<IContextMenu2>().map(MenuMessages::V2))
+        .ok();
+    let mut point = POINT::default();
+    ensure!(
+        unsafe { GetCursorPos(&mut point) } != 0,
+        "无法取得系统指针位置"
+    );
+    const SUBCLASS: usize = 2;
+    let attached = handler.as_ref().is_some_and(|handler| unsafe {
+        SetWindowSubclass(
+            window,
+            Some(menu_proc),
+            SUBCLASS,
+            std::ptr::from_ref(handler) as usize,
+        ) != 0
+    });
+    let selected = unsafe {
+        TrackPopupMenu(
+            menu.0,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            point.x,
+            point.y,
+            0,
+            window,
+            null(),
+        )
+    } as u32;
+    if attached {
+        unsafe { RemoveWindowSubclass(window, Some(menu_proc), SUBCLASS) };
+    }
+    if (FIRST..=LAST).contains(&selected) {
+        revalidate()?;
+        let invoke = CMINVOKECOMMANDINFO {
+            cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
+            hwnd: ShellWindow(window),
+            lpVerb: PCSTR((selected - FIRST) as usize as *const u8),
+            nShow: SW_SHOWNORMAL,
+            ..Default::default()
+        };
+        unsafe { commands.InvokeCommand(&invoke) }.context("系统菜单操作未完成")?;
+    }
+    Ok(())
+}
+
 /// 检测当前前台窗口是否为全屏游戏或全屏演示，避免双 Ctrl 误触打断用户。
 fn is_foreground_fullscreen() -> bool {
     unsafe {

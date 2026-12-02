@@ -15,8 +15,8 @@ mod worker;
 pub use extract::Location;
 pub use ipc::serve;
 pub use search::{
-    ContentHit, ContentReader, ExtensionFilter, Highlight, MatchEvidence, SearchMode,
-    SearchOptions, SearchResponse,
+    preview_matches, ContentHit, ContentReader, ExtensionFilter, Highlight, MatchEvidence,
+    SearchMode, SearchOptions, SearchResponse,
 };
 pub use worker::{extract_worker, extract_worker_serve, extract_worker_with_ocr, WorkerOptions};
 

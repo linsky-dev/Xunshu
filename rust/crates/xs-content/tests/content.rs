@@ -50,6 +50,50 @@ fn zip(files: &[(&str, &str)]) -> Vec<u8> {
 }
 
 #[test]
+fn preview_jumps_between_ofd_pages_and_rejects_changed_document() -> anyhow::Result<()> {
+    let tmp = sandbox();
+    let data = tmp.path().join("data");
+    let docs = tmp.path().join("docs");
+    fs::create_dir(&docs)?;
+    settings(&data, &docs);
+    let path = docs.join("样本.ofd");
+    let manifest = r#"<OFD xmlns="http://www.ofdspec.org/2016"><DocBody><DocRoot>Document.xml</DocRoot></DocBody></OFD>"#;
+    let doc = r#"<Document xmlns="http://www.ofdspec.org/2016"><Pages><Page ID="13" BaseLoc="a.xml"/><Page ID="3" BaseLoc="b.xml"/></Pages></Document>"#;
+    let page = |number| {
+        format!(
+            r#"<Page xmlns="http://www.ofdspec.org/2016"><Content><Layer><TextObject><TextCode>合成资料第 {number} 页</TextCode></TextObject></Layer></Content></Page>"#
+        )
+    };
+    fs::write(
+        &path,
+        zip(&[
+            ("OFD.xml", manifest),
+            ("Document.xml", doc),
+            ("a.xml", &page(1)),
+            ("b.xml", &page(2)),
+        ]),
+    )?;
+    let cancel = AtomicBool::new(false);
+    assert!(rebuild(&data, worker(), &cancel)?.published);
+    let response =
+        ContentReader::new(&data).search("合成资料", &SearchOptions::default(), &cancel)?;
+    let hits = xs_content::preview_matches(&data, &response, 0, "合成资料", &cancel)?;
+    assert_eq!(
+        hits.iter()
+            .map(|hit| hit.location.clone())
+            .collect::<Vec<_>>(),
+        [Location::Page { number: 1 }, Location::Page { number: 2 }]
+    );
+    for hit in &hits {
+        let span = &hit.highlights[0];
+        assert_eq!(&hit.snippet[span.start..span.end], "合成资料");
+    }
+    fs::write(&path, b"changed")?;
+    assert!(xs_content::preview_matches(&data, &response, 0, "合成资料", &cancel).is_err());
+    Ok(())
+}
+
+#[test]
 fn compliance_uses_the_authorized_snapshot_and_exports_only_current_matches() {
     use sha2::{Digest, Sha256};
     use xs_content::compliance::{scan, Criteria, Scope};

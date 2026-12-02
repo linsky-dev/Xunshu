@@ -1,5 +1,9 @@
 # 寻枢 Rust 历史验证与当前版本差异
 
+## 95+ 升级 M4.3 动作面板、筛选标签和跳页预览
+
+2026-12-02，Windows 11 和 WSL Debian 通过格式、严格 Clippy 和工作区测试。真实正文工作进程完成两页合成 OFD 的收录，并验证预览按页顺序保留命中高亮、文件改动后拒绝使用旧结果。Windows 11 原生烟测验证托盘、进程切换及八种文件类别。新原生菜单和拖出的第三方程序交互仍待验收。[Windows 原生菜单 API](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-icontextmenu)
+
 ## 95+ 升级 M5.1 接收目录
 
 2026-12-02，Windows 11 与 WSL Debian 均通过格式检查、严格 Clippy 与工作区测试。合成目录测试覆盖微信、企业微信、QQ、钉钉、飞书、浏览器目录发现与扩展名限制，验证同级私用缓存未进入收录候选。各客户端实际默认及重定向路径待实机核对。
