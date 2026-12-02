@@ -31,6 +31,15 @@ impl Default for WorkerOptions {
 }
 
 impl WorkerOptions {
+    pub(crate) fn for_document_build(ocr: bool) -> Self {
+        let mut options = Self::default();
+        if ocr && cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            // 统信 ARM64 冷启动需加载离线推理库和模型，保留单份文档的总时间上限。
+            options.timeout_ms = 90_000;
+        }
+        options
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             (64..=8192).contains(&self.memory_mib) && (10..=300_000).contains(&self.timeout_ms),

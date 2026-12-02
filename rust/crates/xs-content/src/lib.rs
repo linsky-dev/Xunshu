@@ -157,7 +157,7 @@ pub fn apply_queued_changes(
     executable: &Path,
     cancel: &AtomicBool,
 ) -> Result<BuildReport> {
-    rebuild_inner(dir, executable, &WorkerOptions::default(), cancel, true)
+    rebuild_inner(dir, executable, None, cancel, true)
 }
 const CHECKPOINT_BATCH: usize = 256;
 const CHECKPOINT_MAX_BATCH: usize = 4096;
@@ -438,9 +438,9 @@ pub fn watch_changes(
     Ok(())
 }
 
-/// 使用相邻的受信任抽取程序重建独立正文库，默认每份文档 384 MiB／10 秒。
+/// 使用相邻的受信任抽取程序重建独立正文库，按平台和 OCR 设置选择抽取预算。
 pub fn rebuild(dir: &Path, executable: &Path, cancel: &AtomicBool) -> Result<BuildReport> {
-    rebuild_with_worker_options(dir, executable, &WorkerOptions::default(), cancel)
+    rebuild_inner(dir, executable, None, cancel, false)
 }
 
 pub fn rebuild_with_worker_options(
@@ -449,17 +449,19 @@ pub fn rebuild_with_worker_options(
     options: &WorkerOptions,
     cancel: &AtomicBool,
 ) -> Result<BuildReport> {
-    rebuild_inner(dir, executable, options, cancel, false)
+    rebuild_inner(dir, executable, Some(options), cancel, false)
 }
 
 fn rebuild_inner(
     dir: &Path,
     executable: &Path,
-    options: &WorkerOptions,
+    options: Option<&WorkerOptions>,
     cancel: &AtomicBool,
     use_queue: bool,
 ) -> Result<BuildReport> {
     let policy = Policy::load(dir)?;
+    let defaults = WorkerOptions::for_document_build(policy.settings.ocr_enabled);
+    let options = options.unwrap_or(&defaults);
     options.validate()?;
     xs_platform::validate_local_path(executable, false)?;
     ensure!(
