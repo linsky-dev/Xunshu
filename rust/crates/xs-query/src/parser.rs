@@ -424,6 +424,11 @@ impl Parser {
                     needs_value = true;
                 }
                 "source" => {
+                    if let Some(source) = predicates::LocalSource::parse(suffix) {
+                        self.require_plain(context, word.offset)?;
+                        constraints.push(Expr::Leaf(Leaf::LocalSource(source)));
+                        return Ok(Expr::and(constraints));
+                    }
                     context.field = Field::Source;
                     context.explicit_field = true;
                     needs_value = true;
@@ -464,6 +469,14 @@ impl Parser {
                     let mut extensions = Vec::new();
                     for ext in suffix.split(';') {
                         let ext = ext.strip_prefix('.').unwrap_or(ext);
+                        if ext.eq_ignore_ascii_case("gov") {
+                            extensions.extend(
+                                predicates::GOV_EXTENSIONS
+                                    .iter()
+                                    .map(|value| (*value).to_owned()),
+                            );
+                            continue;
+                        }
                         if ext.len() > 128
                             || ext
                                 .chars()
@@ -479,6 +492,14 @@ impl Parser {
                     extensions.sort();
                     extensions.dedup();
                     constraints.push(Expr::Leaf(Leaf::Extension(extensions)));
+                    return Ok(Expr::and(constraints));
+                }
+                "docno" => {
+                    self.require_plain(context, word.offset)?;
+                    let query = format!("docno:{suffix}");
+                    let number = crate::DocumentNumber::from_query(&query)?
+                        .ok_or_else(|| QueryError::new(word.offset, "缺少公文字号"))?;
+                    constraints.push(Expr::Leaf(Leaf::DocumentNumber(number)));
                     return Ok(Expr::and(constraints));
                 }
                 "size" => {

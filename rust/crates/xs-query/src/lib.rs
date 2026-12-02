@@ -6,7 +6,9 @@
 //! This is an independent implementation from public syntax documentation;
 //! it includes no recovered keyword table or proprietary character mappings.
 
+mod document_number;
 mod parser;
+pub use document_number::DocumentNumber;
 mod phonetic;
 pub use phonetic::pinyin_initials;
 mod predicates;
@@ -188,13 +190,23 @@ impl Query {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs().min(i64::MAX as u64) as i64)
             .unwrap_or(0);
-        parser::parse(text, now, true).map(Self::from_expr)
+        Self::parse_with_time(text, now, true)
     }
 
     /// Deterministic entry point for date-dependent saved searches and tests.
     /// Relative dates are fixed at parse time and interpreted in UTC.
     pub fn parse_at(text: &str, now_unix_utc: i64) -> Result<Self, QueryError> {
-        parser::parse(text, now_unix_utc, false).map(Self::from_expr)
+        Self::parse_with_time(text, now_unix_utc, false)
+    }
+
+    fn parse_with_time(text: &str, now: i64, local: bool) -> Result<Self, QueryError> {
+        if text.len() <= MAX_QUERY_BYTES
+            && !text.contains(':')
+            && let Some(number) = DocumentNumber::from_query(text)?
+        {
+            return Ok(Self::from_expr(Expr::Leaf(Leaf::DocumentNumber(number))));
+        }
+        parser::parse(text, now, local).map(Self::from_expr)
     }
 
     /// 普通名字查询可以跳过导入属性解析及附加属性读取。
@@ -346,6 +358,8 @@ pub(crate) enum Leaf {
     },
     Directory(bool),
     Extension(Vec<String>),
+    DocumentNumber(DocumentNumber),
+    LocalSource(predicates::LocalSource),
     Size(predicates::SizePredicate),
     Modified(predicates::DatePredicate),
     Created(predicates::DatePredicate),
@@ -499,7 +513,8 @@ impl Expr {
     fn needs_path(&self) -> bool {
         match self {
             Self::Leaf(
-                Leaf::DirectoryPath { .. }
+                Leaf::LocalSource(_)
+                | Leaf::DirectoryPath { .. }
                 | Leaf::DirectoryName { .. }
                 | Leaf::Text {
                     field: Field::Path, ..
@@ -571,6 +586,12 @@ impl Leaf {
                     .then_some(0)
             }
             Self::Size(predicate) => predicate.matches(entry.size).then_some(0),
+            Self::DocumentNumber(number) => (!entry.is_dir
+                && DocumentNumber::in_text(entry.name).any(|(actual, _)| number.matches(&actual)))
+            .then_some(2200),
+            Self::LocalSource(source) => {
+                (entry.source == "local" && source.matches(entry.path)).then_some(0)
+            }
             Self::Modified(predicate) => predicate.matches(entry.modified).then_some(0),
             Self::Created(predicate) => {
                 predicate.matches(evaluation.metadata.created?).then_some(0)
@@ -650,6 +671,7 @@ impl Leaf {
             {
                 CandidatePlan::Ext(exts.clone())
             }
+            Self::DocumentNumber(number) => CandidatePlan::Literal(format!("{:04}", number.year)),
             Self::Text {
                 field: Field::Name,
                 pattern: Pattern::Smart { needle, .. },

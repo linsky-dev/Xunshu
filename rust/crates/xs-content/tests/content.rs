@@ -113,6 +113,58 @@ fn compliance_uses_the_authorized_snapshot_and_exports_only_current_matches() {
 }
 
 #[test]
+fn indexed_document_numbers_are_exact_and_removed_on_update() {
+    let tmp = sandbox();
+    let data = tmp.path().join("data");
+    let docs = tmp.path().join("docs");
+    fs::create_dir_all(&docs).unwrap();
+    settings(&data, &docs);
+    let file = docs.join("notice.txt");
+    fs::write(&file, "请核对依据国发〔２０２６〕0012号 的事项").unwrap();
+    fs::write(docs.join("different.txt"), "某政办发[2026]12号").unwrap();
+    fs::write(docs.join("plain.txt"), "国发 2026 12号").unwrap();
+    let cancel = AtomicBool::new(false);
+    assert!(rebuild(&data, worker(), &cancel).unwrap().published);
+    let mut reader = ContentReader::new(&data);
+    let page = reader
+        .search("docno:国发2026-12", &SearchOptions::default(), &cancel)
+        .unwrap();
+    assert_eq!(page.indexed_total, 1);
+    assert_eq!(
+        page.hits[0].evidence,
+        xs_content::MatchEvidence::DocumentNumber
+    );
+    let highlight = &page.hits[0].highlights[0];
+    assert_eq!(
+        &page.hits[0].snippet[highlight.start..highlight.end],
+        "国发〔２０２６〕0012号"
+    );
+    assert_eq!(
+        reader
+            .search("2026 12号", &SearchOptions::default(), &cancel)
+            .unwrap()
+            .indexed_total,
+        2
+    );
+    fs::write(&file, "修订为 国发〔2026〕18号").unwrap();
+    assert!(rebuild(&data, worker(), &cancel).unwrap().published);
+    assert_eq!(
+        reader
+            .search("docno:国发2026-12", &SearchOptions::default(), &cancel)
+            .unwrap()
+            .indexed_total,
+        0
+    );
+    assert_eq!(
+        reader
+            .search("docno:国发2026-18", &SearchOptions::default(), &cancel)
+            .unwrap()
+            .indexed_total,
+        1
+    );
+}
+
+#[test]
 fn real_worker_indexes_safe_formats_and_locations() {
     let tmp = sandbox();
     let data = tmp.path().join("app");

@@ -75,6 +75,7 @@ pub struct Highlight {
 pub enum MatchEvidence {
     #[default]
     Lexical,
+    DocumentNumber,
     Semantic,
     LexicalAndSemantic,
 }
@@ -83,6 +84,7 @@ impl MatchEvidence {
     pub fn label(self) -> &'static str {
         match self {
             Self::Lexical => "正文关键词命中",
+            Self::DocumentNumber => "公文字号命中",
             Self::Semantic => "离线语义相似",
             Self::LexicalAndSemantic => "关键词 + 语义共同命中",
         }
@@ -212,6 +214,10 @@ impl ContentReader {
             "正文类型筛选需要关键词查询与有效的扩展名"
         );
         let terms = Terms::parse(query)?;
+        ensure!(
+            terms.document_number.is_none() || mode == SearchMode::Lexical,
+            "公文字号使用精确检索"
+        );
         let result = self.search_current(query, &terms, mode, options, &cancel);
         if result.is_err() && !cancel.load(Ordering::Acquire) {
             self.release();
@@ -383,13 +389,30 @@ fn lexical_ranked(
     page: Option<&SearchOptions>,
     cancel: &AtomicBool,
 ) -> Result<(usize, Vec<Ranked>)> {
-    let mut rank = catalog.db.prepare_cached(
-        "SELECT s.doc, s.id, bm25(terms) AS score
+    let sql = match &terms.document_number {
+        Some(number) if number.agency.is_empty() => {
+            "SELECT s.doc,s.id,0.0 FROM document_numbers n JOIN segments s ON s.id=n.segment
+             WHERE n.year=?1 AND n.serial=?2 ORDER BY s.doc,s.id"
+        }
+        Some(_) => {
+            "SELECT s.doc,s.id,0.0 FROM document_numbers n JOIN segments s ON s.id=n.segment
+             WHERE n.year=?1 AND n.serial=?2 AND n.agency=?3 ORDER BY s.doc,s.id"
+        }
+        None => {
+            "SELECT s.doc, s.id, bm25(terms) AS score
          FROM terms JOIN segments s ON s.id=terms.rowid
          WHERE terms MATCH ?1
-         ORDER BY score, s.doc, s.id",
-    )?;
-    let mut rows = rank.query([&terms.expression])?;
+         ORDER BY score, s.doc, s.id"
+        }
+    };
+    let mut rank = catalog.db.prepare_cached(sql)?;
+    let mut rows = match &terms.document_number {
+        Some(number) if number.agency.is_empty() => {
+            rank.query(params![number.year, number.serial])?
+        }
+        Some(number) => rank.query(params![number.year, number.serial, number.agency])?,
+        None => rank.query([&terms.expression])?,
+    };
     let mut docs = HashSet::new();
     let mut excluded = HashSet::new();
     let filter = page.and_then(|options| options.extension_filter.as_ref());
@@ -433,7 +456,11 @@ fn lexical_ranked(
                     segment: row.get(1)?,
                     score: -row.get::<_, f64>(2)?,
                     window: None,
-                    evidence: MatchEvidence::Lexical,
+                    evidence: if terms.document_number.is_some() {
+                        MatchEvidence::DocumentNumber
+                    } else {
+                        MatchEvidence::Lexical
+                    },
                 });
             }
         }
@@ -906,11 +933,22 @@ pub(crate) fn index_text(text: &str) -> String {
 struct Terms {
     groups: Vec<Vec<String>>,
     expression: String,
+    document_number: Option<xs_query::DocumentNumber>,
 }
 
 impl Terms {
     fn parse(query: &str) -> Result<Self> {
         ensure!(query.len() <= MAX_QUERY_BYTES, "正文查询超出长度限制");
+        if let Some(document_number) = xs_query::DocumentNumber::from_query(query)? {
+            return Ok(Self {
+                groups: Vec::new(),
+                expression: format!(
+                    "#docno/{}/{}/{}",
+                    document_number.agency, document_number.year, document_number.serial
+                ),
+                document_number: Some(document_number),
+            });
+        }
         let groups: Vec<Vec<String>> = query
             .split_whitespace()
             .map(|word| {
@@ -932,25 +970,36 @@ impl Terms {
             .map(|tokens| format!("\"{}\"", tokens.join(" ")))
             .collect::<Vec<_>>()
             .join(" AND ");
-        Ok(Self { groups, expression })
+        Ok(Self {
+            groups,
+            expression,
+            document_number: None,
+        })
     }
 
     fn snippet(&self, body: &str) -> (String, Vec<Highlight>) {
-        let tokens = tokenize(body);
-        // Duplicate terms can affect BM25: keep the original FTS expression,
-        // but deduplicate identical groups for snippet highlights.
-        let mut groups: Vec<_> = self.groups.iter().collect();
-        groups.sort_unstable();
-        groups.dedup();
         let mut spans = Vec::new();
-        for group in groups {
-            for slice in tokens.windows(group.len()) {
-                if slice
-                    .iter()
-                    .zip(group)
-                    .all(|(token, term)| &token.value == term)
-                {
-                    spans.push((slice[0].start, slice[slice.len() - 1].end));
+        if let Some(number) = &self.document_number {
+            spans.extend(
+                xs_query::DocumentNumber::in_text(body)
+                    .filter(|(actual, _)| number.matches(actual))
+                    .map(|(_, span)| (span.start, span.end)),
+            );
+        } else {
+            let tokens = tokenize(body);
+            // 保留 BM25 的重复词语义，仅在生成高亮时合并重复词项。
+            let mut groups: Vec<_> = self.groups.iter().collect();
+            groups.sort_unstable();
+            groups.dedup();
+            for group in groups {
+                for slice in tokens.windows(group.len()) {
+                    if slice
+                        .iter()
+                        .zip(group)
+                        .all(|(token, term)| &token.value == term)
+                    {
+                        spans.push((slice[0].start, slice[slice.len() - 1].end));
+                    }
                 }
             }
         }

@@ -2372,7 +2372,9 @@ impl App {
                 ctx,
                 filter,
                 self.view == View::Quick,
-                settings.semantic_enabled,
+                settings.semantic_enabled
+                    && xs_query::DocumentNumber::from_query(query)
+                        .is_ok_and(|number| number.is_none()),
             );
         }
     }
@@ -2384,7 +2386,8 @@ impl App {
             && self.filter != Filter::Folders
             && !query.is_empty()
             && !query.starts_with(['!', '-'])
-            && !query.contains([':', '：', '/', '\\', '*', '?', '|', '<', '>', '"'])
+            && (xs_query::DocumentNumber::from_query(query).is_ok_and(|number| number.is_some())
+                || !query.contains([':', '：', '/', '\\', '*', '?', '|', '<', '>', '"']))
     }
 
     fn show_body_results(&mut self, ui: &mut egui::Ui, quick: bool) -> bool {

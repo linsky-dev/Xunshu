@@ -25,6 +25,107 @@ fn compliance_criteria_select_only_explicit_supported_queries() {
 }
 
 #[test]
+fn government_queries_cover_normalized_numbers_formats_dates_and_sources() {
+    let evaluate = |query: &str, name: &str, path: &str, modified: i64, source: &str| {
+        // 2026-06-17，周三。
+        Query::parse_at(query, 1_781_697_600)
+            .unwrap()
+            .matches(&EntryRef {
+                name,
+                path,
+                size: 0,
+                modified,
+                is_dir: false,
+                source,
+            })
+    };
+    let positive = [
+        "国发〔2026〕12号.pdf",
+        "国发[2026]12号.pdf",
+        "国发(2026)12号.pdf",
+        "国发（2026）12号.pdf",
+        "国发［２０２６］１２号.pdf",
+        "国发【2026】12号.pdf",
+        "国发〔2026〕0012 号.pdf",
+        "国发　〔 2026 〕 12号.pdf",
+        "依据国发〔2026〕12号.pdf",
+        "通知-国发〔2026〕12号.pdf",
+    ];
+    let negative = [
+        "国发〔2025〕12号.pdf",
+        "国发〔2026〕120号.pdf",
+        "国发〔2026〕2号.pdf",
+        "国发〔2026]12号.pdf",
+        "国发2026-12.pdf",
+        "国发2026年12月.pdf",
+    ];
+    for name in positive {
+        assert!(
+            evaluate("docno:国发2026-12", name, "/docs/report.pdf", 0, "local"),
+            "{name}"
+        );
+        assert!(
+            evaluate("2026 12号", name, "/docs/report.pdf", 0, "local"),
+            "{name}"
+        );
+    }
+    for name in negative {
+        assert!(
+            !evaluate("docno:国发2026-12", name, "/docs/report.pdf", 0, "local"),
+            "{name}"
+        );
+    }
+    for ext in [
+        "ofd", "docx", "doc", "pdf", "wps", "xlsx", "xls", "pptx", "ppt",
+    ] {
+        assert!(
+            evaluate(
+                "ext:gov",
+                &format!("sample.{ext}"),
+                "/docs/report",
+                0,
+                "local"
+            ),
+            "{ext}"
+        );
+    }
+    assert!(!evaluate(
+        "ext:gov",
+        "sample.png",
+        "/docs/report",
+        0,
+        "local"
+    ));
+    for (query, path) in [
+        ("source:wechat", r"D:\Documents\WeChat Files\sample.pdf"),
+        ("source:wechat", "/home/a/xwechat_files/sample.pdf"),
+        ("source:dingtalk", "/home/a/钉钉下载/sample.pdf"),
+        ("source:oa", "/home/a/办公系统下载/sample.pdf"),
+    ] {
+        assert!(evaluate(query, "sample.pdf", path, 0, "local"), "{path}");
+        assert!(
+            !evaluate(query, "sample.pdf", path, 0, "offline:test"),
+            "{path}"
+        );
+    }
+    for query in [
+        "dm:today",
+        "dm:thisweek",
+        "dm:last30d",
+        "dm:2026-01..2026-06",
+    ] {
+        assert!(
+            evaluate(query, "sample.pdf", "/docs/report", 1_781_697_600, "local"),
+            "{query}"
+        );
+        assert!(
+            !evaluate(query, "sample.pdf", "/docs/report", 0, "local"),
+            "{query}"
+        );
+    }
+}
+
+#[test]
 fn imported_unknown_metadata_does_not_become_a_value_under_negation() {
     let entry = EntryRef {
         name: "report.pdf",

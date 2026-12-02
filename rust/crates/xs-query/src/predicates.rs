@@ -2,6 +2,38 @@ use crate::QueryError;
 use chrono::{DateTime, Datelike, Local, LocalResult, NaiveDate, TimeZone, Utc};
 use std::cmp::Ordering;
 
+pub(crate) const GOV_EXTENSIONS: &[&str] = &[
+    "ofd", "docx", "doc", "pdf", "wps", "xlsx", "xls", "pptx", "ppt",
+];
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LocalSource {
+    WeChat,
+    DingTalk,
+    Office,
+}
+
+impl LocalSource {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "wechat" => Some(Self::WeChat),
+            "dingtalk" => Some(Self::DingTalk),
+            "oa" => Some(Self::Office),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn matches(self, path: &str) -> bool {
+        let aliases: &[&str] = match self {
+            Self::WeChat => &["wechat files", "xwechat_files", "微信文件"],
+            Self::DingTalk => &["dingtalk", "dingding", "钉钉", "钉钉下载"],
+            Self::Office => &["oa", "oa下载", "办公系统下载", "政务oa"],
+        };
+        crate::parent_path(path)
+            .split(['/', '\\'])
+            .any(|part| aliases.iter().any(|alias| part.eq_ignore_ascii_case(alias)))
+    }
+}
 /// 仅在已授权正文索引中执行的巡检条件。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComplianceScope {
@@ -365,6 +397,21 @@ fn period_with_timezone<Tz: TimeZone>(
             return Some(Period {
                 start: midnight(today.pred_opt()?)?,
                 end: midnight(today)?,
+            });
+        }
+        "thisweek" => {
+            let start = today.checked_sub_days(chrono::Days::new(u64::from(
+                today.weekday().num_days_from_monday(),
+            )))?;
+            return Some(Period {
+                start: midnight(start)?,
+                end: midnight(start.checked_add_days(chrono::Days::new(7))?)?,
+            });
+        }
+        "last30d" => {
+            return Some(Period {
+                start: midnight(today.checked_sub_days(chrono::Days::new(29))?)?,
+                end: midnight(today.succ_opt()?)?,
             });
         }
         "thisyear" | "thismonth" => {

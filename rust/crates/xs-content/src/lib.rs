@@ -229,6 +229,7 @@ fn content_index_token(settings: &Settings) -> Result<String> {
     hash.update(b"\0xlsx-sparse-v2");
     // Previous ODS snapshots may have accepted silently capped repeat counts.
     hash.update(b"\0ods-budget-v1");
+    hash.update(b"\0doc-number-v1");
     let archive_limit = extract::archive_content_limit()?;
     if archive_limit != 20 * 1024 * 1024 {
         hash.update(b"\0archive-content-limit");
@@ -626,6 +627,10 @@ fn rebuild_inner(
              CREATE TABLE documents(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, revision TEXT NOT NULL);
              CREATE TABLE segments(id INTEGER PRIMARY KEY, doc INTEGER NOT NULL REFERENCES documents(id),
                                    location TEXT NOT NULL, body TEXT NOT NULL);
+             CREATE TABLE document_numbers(segment INTEGER NOT NULL REFERENCES segments(id),
+                                           year INTEGER NOT NULL, serial INTEGER NOT NULL, agency TEXT NOT NULL,
+                                           PRIMARY KEY(segment,year,serial,agency)) WITHOUT ROWID;
+             CREATE INDEX document_numbers_lookup ON document_numbers(year,serial,agency);
              CREATE TABLE vectors(doc INTEGER NOT NULL REFERENCES documents(id),
                                   segment INTEGER NOT NULL REFERENCES segments(id),
                                   start INTEGER NOT NULL, end INTEGER NOT NULL, embedding BLOB NOT NULL,
@@ -729,6 +734,9 @@ fn rebuild_inner(
         let mut insert_segment =
             tx.prepare_cached("INSERT INTO segments(doc,location,body) VALUES (?,?,?)")?;
         let mut insert_terms = tx.prepare_cached("INSERT INTO terms(rowid,tokens) VALUES (?,?)")?;
+        let mut insert_number = tx.prepare_cached(
+            "INSERT OR IGNORE INTO document_numbers(segment,year,serial,agency) VALUES (?,?,?,?)",
+        )?;
         let mut insert_vector = tx.prepare_cached(
             "INSERT INTO vectors(doc,segment,start,end,embedding) VALUES (?,?,?,?,?)",
         )?;
@@ -753,6 +761,9 @@ fn rebuild_inner(
                 segment.text,
             ])?;
             insert_terms.execute(params![id, tokens])?;
+            for (number, _) in xs_query::DocumentNumber::in_text(&segment.text) {
+                insert_number.execute(params![id, number.year, number.serial, number.agency])?;
+            }
             if let Some(model) = model.as_mut() {
                 for (offset, passage) in semantic::passages(&segment.text) {
                     policy.verify(dir)?;
@@ -778,7 +789,13 @@ fn rebuild_inner(
             }
             report.segments += 1;
         }
-        drop((insert_document, insert_segment, insert_terms, insert_vector));
+        drop((
+            insert_document,
+            insert_segment,
+            insert_terms,
+            insert_number,
+            insert_vector,
+        ));
         tx.commit()?;
         dirty += 1;
         if dirty >= CHECKPOINT_MAX_BATCH
@@ -1055,6 +1072,10 @@ fn remove_document(db: &Connection, path: &str) -> Result<bool> {
         [doc],
     )?;
     db.execute("DELETE FROM vectors WHERE doc=?1", [doc])?;
+    db.execute(
+        "DELETE FROM document_numbers WHERE segment IN (SELECT id FROM segments WHERE doc=?1)",
+        [doc],
+    )?;
     db.execute("DELETE FROM segments WHERE doc=?1", [doc])?;
     db.execute("DELETE FROM documents WHERE id=?1", [doc])?;
     Ok(true)
