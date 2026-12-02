@@ -22,6 +22,8 @@ use crate::{desktop, ACCENT, BACKGROUND, BORDER, ERROR, INK, MUTED};
 const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
 const VALIDATION_INTERVAL: Duration = Duration::from_millis(500);
 const VALIDATION_TIMEOUT: Duration = Duration::from_secs(2);
+// 给词法结果至少一个绘制帧，语义计算不占用第一批正文的查询时间。
+const SEMANTIC_AFTER_LEXICAL: Duration = Duration::from_millis(35);
 
 struct Validation {
     id: u64,
@@ -251,8 +253,10 @@ pub struct Pane {
     automatic_watch: bool,
     offset: usize,
     id: u64,
-    active: Option<u64>,
+    active: Option<(u64, SearchMode)>,
     pending: Option<SearchRequest>,
+    refine_at: Option<Instant>,
+    refinement_error: Option<String>,
     results: Option<Arc<SearchResponse>>,
     keyboard_row: Option<usize>,
     notice: Option<String>,
@@ -310,6 +314,8 @@ impl Pane {
         self.client = None;
         self.active = None;
         self.pending = None;
+        self.refine_at = None;
+        self.refinement_error = None;
         self.keyboard_row = None;
         self.results = None;
         self.validation = None;
@@ -334,7 +340,7 @@ impl Pane {
                 json!({"id":request.id,"method":"search","query":request.query,"mode":request.mode,
                 "options":{"offset":request.offset,"limit":self.page_size,"extension_filter":self.extension_filter}}),
             )?;
-            self.active = Some(request.id);
+            self.active = Some((request.id, request.mode));
             self.offset = request.offset;
         }
         Ok(())
@@ -351,20 +357,77 @@ impl Pane {
         self.results = None;
         self.validation = None;
         self.next_validation = None;
+        self.refine_at = None;
+        self.refinement_error = None;
         self.error = None;
         self.pending = Some(SearchRequest {
             id: self.id,
             query: query.into(),
             offset,
-            mode: self.mode,
+            mode: if offset == 0 {
+                SearchMode::Lexical
+            } else {
+                self.mode
+            },
         });
-        if let Some(active) = self.active {
+        if let Some((active, _)) = self.active {
             self.client
                 .as_ref()
                 .unwrap()
                 .send(json!({"id":0,"method":"cancel","request_id":active}))?;
         }
         self.launch()
+    }
+
+    fn accept_result(
+        &mut self,
+        id: u64,
+        result: Result<Box<SearchResponse>, String>,
+        now: Instant,
+    ) {
+        let Some((active, mode)) = self.active.filter(|(active, _)| *active == id) else {
+            return;
+        };
+        self.active = None;
+        if self.id != active {
+            return;
+        }
+        match result {
+            Ok(response) => {
+                let selected = self.selected_path();
+                self.keyboard_row =
+                    selected.and_then(|path| response.hits.iter().position(|hit| hit.path == path));
+                self.results = Some(Arc::from(response));
+                self.validation = None;
+                self.next_validation = None;
+                if self.offset == 0
+                    && self.mode == SearchMode::Hybrid
+                    && mode == SearchMode::Lexical
+                {
+                    self.refine_at = Some(now + SEMANTIC_AFTER_LEXICAL);
+                }
+            }
+            Err(error) if mode == SearchMode::Hybrid && self.results.is_some() => {
+                self.refinement_error = Some(error);
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn queue_refinement(&mut self, ctx: &egui::Context, now: Instant) {
+        if let Some(due) = self.refine_at {
+            if now < due {
+                ctx.request_repaint_after(due - now);
+            } else {
+                self.refine_at = None;
+                self.pending = Some(SearchRequest {
+                    id: self.id,
+                    query: self.query.trim().to_owned(),
+                    offset: 0,
+                    mode: SearchMode::Hybrid,
+                });
+            }
+        }
     }
 
     fn rebuild(&mut self, profile: &Path, ctx: &egui::Context) -> Result<()> {
@@ -460,24 +523,21 @@ impl Pane {
             }
         }
         let mut failure = None;
+        let mut search_replies = Vec::new();
         if let Some(client) = &mut self.client {
             for reply in client.replies.try_iter() {
                 match reply {
                     Reply::Ready => client.ready = true,
                     Reply::Failed(error) => failure = Some(error),
-                    Reply::Search(id, result) if self.active == Some(id) => {
-                        self.active = None;
-                        if id == self.id {
-                            match result {
-                                Ok(response) => self.results = Some(Arc::from(response)),
-                                Err(error) => self.error = Some(error),
-                            }
-                        }
-                    }
-                    Reply::Search(..) => {}
+                    Reply::Search(id, result) => search_replies.push((id, result)),
                 }
             }
         }
+        let now = Instant::now();
+        for (id, result) in search_replies {
+            self.accept_result(id, result, now);
+        }
+        self.queue_refinement(ctx, now);
         if let Err(error) = self.launch() {
             failure = Some(error.to_string());
         }
@@ -766,13 +826,18 @@ impl Pane {
     }
 
     pub fn clear_search(&mut self) {
-        if let (Some(request_id), Some(client)) =
-            (self.active.filter(|id| *id == self.id), &self.client)
-        {
+        if let (Some(request_id), Some(client)) = (
+            self.active
+                .filter(|(id, _)| *id == self.id)
+                .map(|(id, _)| id),
+            &self.client,
+        ) {
             let _ = client.send(json!({"id":0,"method":"cancel","request_id":request_id}));
         }
         self.id = self.id.wrapping_add(1).max(2);
         self.pending = None;
+        self.refine_at = None;
+        self.refinement_error = None;
         self.keyboard_row = None;
         self.results = None;
         self.validation = None;
@@ -787,20 +852,41 @@ impl Pane {
     ) -> Option<String> {
         let mut open = None;
         let mut next = None;
+        let refining = self.refine_at.is_some()
+            || self.active == Some((self.id, SearchMode::Hybrid))
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|request| request.mode == SearchMode::Hybrid);
+        if refining {
+            ui.label(RichText::new("正在补充离线语义结果…").small().color(MUTED));
+        } else if let Some(error) = &self.refinement_error {
+            ui.label(RichText::new("离线语义暂不可用").small().color(MUTED))
+                .on_hover_text(error);
+        }
         if let Some(response) = &self.results {
             if response.indexed_total == 0 {
                 return None;
             }
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!("正文命中 · {} 份", response.indexed_total))
-                        .strong()
-                        .color(ACCENT),
+                    RichText::new(format!(
+                        "{} · {} 份",
+                        if response.mode == SearchMode::Lexical {
+                            "正文命中"
+                        } else {
+                            "正文与离线语义"
+                        },
+                        response.indexed_total
+                    ))
+                    .strong()
+                    .color(ACCENT),
                 );
-                if self.offset > 0 && ui.small_button("上一组").clicked() {
+                if !refining && self.offset > 0 && ui.small_button("上一组").clicked() {
                     next = Some(self.offset.saturating_sub(self.page_size));
                 }
-                if self.offset + self.page_size < response.indexed_total
+                if !refining
+                    && self.offset + self.page_size < response.indexed_total
                     && ui.small_button("下一组").clicked()
                 {
                     next = Some(self.offset + self.page_size);
@@ -819,7 +905,7 @@ impl Pane {
                         )
                         .truncate(),
                     )
-                    .on_hover_text(&hit.path);
+                    .on_hover_text(format!("{}\n{}", hit.path, hit.evidence.label()));
                 if response.clicked() {
                     open = Some(hit.path.clone());
                 }
@@ -862,7 +948,10 @@ impl Pane {
     }
 
     pub fn has_visible_search(&self) -> bool {
-        self.hit_count() != 0 || self.pending.is_some() || (self.active == Some(self.id))
+        self.hit_count() != 0
+            || self.pending.is_some()
+            || self.refine_at.is_some()
+            || self.active.is_some_and(|(id, _)| id == self.id)
     }
 
     pub fn hit_count(&self) -> usize {
@@ -981,6 +1070,47 @@ fn preview(hit: &ContentHit) -> egui::text::LayoutJob {
 #[cfg(test)]
 mod validation_tests {
     use super::*;
+
+    #[test]
+    fn lexical_reply_schedules_optional_refinement_and_new_input_cancels_it() {
+        let now = Instant::now();
+        let ctx = egui::Context::default();
+        let revision = json!({"identity":{"volume":1,"object":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]},
+            "size":1,"modified":{"seconds":0,"nanoseconds":0},"changed":{"seconds":0,"nanoseconds":0}});
+        let response = || {
+            serde_json::from_value::<SearchResponse>(json!({
+                "generation": 1, "mode": "lexical", "indexed_total": 0,
+                "omitted_stale": 0, "hits": [], "scope_token": "synthetic",
+                "settings_revision": revision, "catalog_revision": revision,
+            }))
+            .unwrap()
+        };
+        let mut pane = Pane::default();
+        pane.clear_search();
+        pane.id = 3;
+        pane.active = Some((2, SearchMode::Lexical));
+        pane.query = "夏季预算".into();
+        pane.mode = SearchMode::Hybrid;
+        pane.accept_result(2, Ok(Box::new(response())), now);
+        assert!(pane.results.is_none());
+        pane.active = Some((3, SearchMode::Lexical));
+        pane.accept_result(3, Ok(Box::new(response())), now);
+        assert!(pane.results.is_some());
+        pane.queue_refinement(&ctx, now);
+        assert!(pane.pending.is_none());
+        pane.queue_refinement(&ctx, now + SEMANTIC_AFTER_LEXICAL);
+        assert_eq!(pane.pending.as_ref().unwrap().mode, SearchMode::Hybrid);
+        pane.pending = None;
+        pane.active = Some((3, SearchMode::Hybrid));
+        pane.accept_result(3, Err("语义失败".into()), now);
+        assert!(pane.results.is_some());
+        assert_eq!(pane.refinement_error.as_deref(), Some("语义失败"));
+        pane.refine_at = Some(now);
+        pane.clear_search();
+        pane.queue_refinement(&ctx, now);
+        assert!(pane.pending.is_none());
+        assert!(pane.results.is_none());
+    }
 
     #[test]
     fn preview_validation_fails_closed_on_timeout_or_disconnect() {
