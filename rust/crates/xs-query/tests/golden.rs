@@ -5,6 +5,26 @@ use xs_query::{
 };
 
 #[test]
+fn compliance_criteria_select_only_explicit_supported_queries() {
+    use xs_query::ComplianceScope;
+    for scope in [ComplianceScope::Secret, ComplianceScope::Sensitive] {
+        assert_eq!(
+            ComplianceScope::from_query(scope.query()).unwrap(),
+            Some(scope)
+        );
+    }
+    for other in ["report", "path:compliance", "org:secret"] {
+        assert!(
+            ComplianceScope::from_query(other).unwrap().is_none(),
+            "{other}"
+        );
+    }
+    for invalid in ["compliance:", "compliance:secret pdf", "compliance:other"] {
+        assert!(ComplianceScope::from_query(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
 fn imported_unknown_metadata_does_not_become_a_value_under_negation() {
     let entry = EntryRef {
         name: "report.pdf",

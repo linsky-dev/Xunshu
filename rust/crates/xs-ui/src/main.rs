@@ -19,6 +19,7 @@ use xs_core::{operations, Index, SearchOptions, SearchResponse};
 use xs_platform::{ScanProgress, Scope, Settings, SetupState, SpeedMode};
 
 mod activity;
+mod compliance_ui;
 mod connectors_ui;
 mod content;
 mod desktop;
@@ -674,6 +675,7 @@ struct App {
     show_activity: bool,
     utility: utility::Pane,
     diagnostics: diagnostics::Pane,
+    compliance: compliance_ui::Pane,
     connectors: connectors_ui::ConnectorsPane,
     installed_apps: Vec<xs_platform::apps::AppEntry>,
     smoke_body: bool,
@@ -1103,6 +1105,7 @@ impl App {
             show_activity: false,
             utility: utility::Pane::default(),
             diagnostics: diagnostics::Pane::default(),
+            compliance: compliance_ui::Pane::default(),
             connectors: connectors_ui::ConnectorsPane::default(),
             installed_apps: xs_platform::apps::discover_installed_apps(),
             smoke_body: args.content && args.smoke_test,
@@ -1516,6 +1519,15 @@ impl App {
     }
     fn run_search(&mut self, ctx: &egui::Context) {
         self.search_due = None;
+        if let Ok(Some(scope)) = xs_query::ComplianceScope::from_query(&self.query) {
+            self.cancel_query();
+            self.content.clear_search();
+            self.results = None;
+            self.selected = None;
+            self.search_error = None;
+            self.compliance.open(ctx, &self.data_dir, scope);
+            return;
+        }
         if self.offset == 0 {
             self.run_body_search(ctx);
         }
@@ -4032,6 +4044,10 @@ impl eframe::App for App {
                 ) {
                     diagnostics::Action::Rebuild => self.scan(ctx),
                     diagnostics::Action::Configure => self.setup(ctx),
+                    diagnostics::Action::Compliance => {
+                        self.compliance
+                            .open(ctx, &self.data_dir, xs_query::ComplianceScope::Secret)
+                    }
                     diagnostics::Action::None => {}
                 }
                 if self.wizard.is_none() {
@@ -4048,6 +4064,7 @@ impl eframe::App for App {
             }
             View::Quick => self.quick_panel(ctx, ime_active, ime_committed),
         }
+        self.compliance.show(ctx, &self.data_dir);
         if self.loading
             || self.searching
             || self.scan_cancel.is_some()

@@ -5066,12 +5066,14 @@ version = "0.18.0-alpha.10"
 dependencies = [
  "anyhow",
  "calamine",
+ "csv",
  "encoding_rs",
  "fs2",
  "image",
  "libc",
  "lopdf",
  "quick-xml 0.41.0",
+ "regex",
  "rusqlite",
  "scraper",
  "serde",
@@ -5083,6 +5085,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "xs-inference",
  "xs-platform",
+ "xs-query",
  "xs-runtime",
  "zip",
 ]

@@ -53,8 +53,9 @@ mod local;
 /// `allow_missing` accepts only a missing suffix after all existing ancestors pass.
 pub use local::{
     atomic_write_local, create_local_dir_all, create_local_dir_new, create_local_new,
-    open_local_read, open_or_create_local_lock, publish_local_dir_new, remove_local_file,
-    validate_local_path, write_local_new, write_local_replace, LocalWriteOutcome,
+    open_local_read, open_local_read_preserve_atime, open_or_create_local_lock,
+    publish_local_dir_new, remove_local_file, validate_local_path, write_local_new,
+    write_local_replace, LocalWriteOutcome,
 };
 
 /// 仅比较规范化的本地路径组成部分；不会访问文件系统或跟随链接。

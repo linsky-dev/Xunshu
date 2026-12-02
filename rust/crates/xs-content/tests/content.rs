@@ -50,6 +50,69 @@ fn zip(files: &[(&str, &str)]) -> Vec<u8> {
 }
 
 #[test]
+fn compliance_uses_the_authorized_snapshot_and_exports_only_current_matches() {
+    use sha2::{Digest, Sha256};
+    use xs_content::compliance::{scan, Criteria, Scope};
+
+    let tmp = sandbox();
+    let data = tmp.path().join("app");
+    let docs = tmp.path().join("docs");
+    fs::create_dir(&docs).unwrap();
+    settings(&data, &docs);
+    let secret = docs.join("公文.txt");
+    let contact = docs.join("联系方式.txt");
+    let changed = docs.join("已修改.txt");
+    let false_positive = docs.join("普通编号.txt");
+    fs::write(&secret, "内部资料\n请按机密要求保存。").unwrap();
+    fs::write(
+        &contact,
+        "联系人电话13800000000，测试身份证11000019000101000X",
+    )
+    .unwrap();
+    fs::write(&changed, "绝密").unwrap();
+    fs::write(
+        &false_positive,
+        "合同流水序号 213800000000 或 0110000190001010001",
+    )
+    .unwrap();
+    fs::write(docs.join("自定义.txt"), "测试项目代号保密标记").unwrap();
+    fs::write(tmp.path().join("范围之外.txt"), "绝密").unwrap();
+    let stop = AtomicBool::new(false);
+    rebuild(&data, worker(), &stop).unwrap();
+    fs::write(&changed, "此文件已修改，重新收录后再检查。").unwrap();
+    fs::write(
+        data.join("compliance-rules.json"),
+        r#"{"rules":[{"id":"project-code","group":"secret","literal":"保密标记"}]}"#,
+    )
+    .unwrap();
+
+    let secret_scan = scan(&data, Criteria::new(Scope::Secret), None, &stop).unwrap();
+    assert_eq!(secret_scan.matched, 2);
+    assert_eq!(secret_scan.omitted_stale, 1);
+    assert!(secret_scan
+        .hits
+        .iter()
+        .any(|hit| hit.rules.iter().any(|rule| rule == "project-code")));
+    let csv = tmp.path().join("巡检.csv");
+    let sensitive = scan(&data, Criteria::new(Scope::Sensitive), Some(&csv), &stop).unwrap();
+    assert_eq!(sensitive.matched, 1);
+    assert_eq!(sensitive.exported, 1);
+    assert_eq!(sensitive.hits[0].rules, ["national-id", "mobile"]);
+    let report = fs::read_to_string(&csv).unwrap();
+    let sha = format!("{:x}", Sha256::digest(fs::read(&contact).unwrap()));
+    assert!(report.contains(&sha));
+    assert!(!report.contains("13800000000"));
+    assert!(!report.contains("11000019000101000X"));
+    assert!(scan(&data, Criteria::new(Scope::Sensitive), Some(&csv), &stop).is_err());
+    assert_eq!(fs::read_to_string(&csv).unwrap(), report);
+
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    let cancelled = tmp.path().join("取消.md");
+    assert!(scan(&data, Criteria::new(Scope::Secret), Some(&cancelled), &stop).is_err());
+    assert!(!cancelled.exists());
+}
+
+#[test]
 fn real_worker_indexes_safe_formats_and_locations() {
     let tmp = sandbox();
     let data = tmp.path().join("app");

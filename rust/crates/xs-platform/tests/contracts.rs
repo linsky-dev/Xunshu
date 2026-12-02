@@ -13,6 +13,39 @@ use xs_platform::{
 
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
+#[test]
+fn evidence_read_preserves_the_source_access_and_modified_times() {
+    use std::{
+        fs::FileTimes,
+        time::{Duration, UNIX_EPOCH},
+    };
+    let fixture = Fixture::new();
+    let path = fixture.file("source.txt", b"synthetic");
+    let original = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    original
+        .set_times(
+            FileTimes::new()
+                .set_accessed(UNIX_EPOCH + Duration::from_secs(1_500_000_000))
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000)),
+        )
+        .unwrap();
+    drop(original);
+    let old = fs::metadata(&path).unwrap();
+    let mut bytes = Vec::new();
+    xs_platform::open_local_read_preserve_atime(&path)
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    let current = fs::metadata(&path).unwrap();
+    assert_eq!(bytes, b"synthetic");
+    assert_eq!(current.accessed().unwrap(), old.accessed().unwrap());
+    assert_eq!(current.modified().unwrap(), old.modified().unwrap());
+    assert_eq!(
+        current.permissions().readonly(),
+        old.permissions().readonly()
+    );
+}
+
 /// Fixtures contain only data created by this test. In the managed cloud run,
 /// TMPDIR points to /tmp/xunshu-rust-validation-036c199d3807 (verified tmpfs).
 struct Fixture(PathBuf);

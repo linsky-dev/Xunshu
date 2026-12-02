@@ -64,6 +64,7 @@ pub(crate) enum Action {
     None,
     Rebuild,
     Configure,
+    Compliance,
 }
 
 #[derive(Default)]
@@ -222,6 +223,9 @@ impl Pane {
                     if self.pending.is_some() || self.error.is_some() {
                         ui.label("此处仍显示上次完成检查时的状态。");
                     }
+                }
+                if ui.button("本地保密巡检").clicked() {
+                    action = Action::Compliance;
                 }
                 if let Some(progress) = progress {
                     ui.label(format!(

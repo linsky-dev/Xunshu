@@ -2,6 +2,39 @@ use crate::QueryError;
 use chrono::{DateTime, Datelike, Local, LocalResult, NaiveDate, TimeZone, Utc};
 use std::cmp::Ordering;
 
+/// 仅在已授权正文索引中执行的巡检条件。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComplianceScope {
+    Secret,
+    Sensitive,
+}
+
+impl ComplianceScope {
+    pub fn from_query(query: &str) -> Result<Option<Self>, QueryError> {
+        let Some((prefix, value)) = query.trim().split_once(':') else {
+            return Ok(None);
+        };
+        if !prefix.eq_ignore_ascii_case("compliance") {
+            return Ok(None);
+        }
+        match value.to_ascii_lowercase().as_str() {
+            "secret" => Ok(Some(Self::Secret)),
+            "sensitive" => Ok(Some(Self::Sensitive)),
+            _ => Err(QueryError::new(
+                prefix.len() + 1,
+                "请输入完整巡检条件 compliance:secret 或 compliance:sensitive",
+            )),
+        }
+    }
+
+    pub fn query(self) -> &'static str {
+        match self {
+            Self::Secret => "compliance:secret",
+            Self::Sensitive => "compliance:sensitive",
+        }
+    }
+}
+
 /// 寻枢内置分类只比较扩展名，路径和文件内容都不参与分类。
 pub fn category_extensions(key: &str) -> Option<&'static [&'static str]> {
     match key {

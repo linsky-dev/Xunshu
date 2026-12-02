@@ -111,6 +111,19 @@ enum Command {
         #[arg(long)]
         semantic: bool,
     },
+    /// 对已授权正文运行保密巡检并可导出新的 CSV 或 Markdown 台账
+    Compliance {
+        /// 选择 secret 或 sensitive
+        #[arg(value_parser = ["secret", "sensitive"])]
+        scope: String,
+        /// 本地新台账路径（.csv 或 .md）
+        #[arg(long)]
+        export: Option<PathBuf>,
+        #[arg(long, default_value_t = 40)]
+        limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+    },
     #[command(hide = true)]
     ContentSelfTest { query: String },
     /// 为桌面提供继承式正文查询进程
@@ -210,6 +223,23 @@ fn absolute(path: PathBuf) -> Result<PathBuf> {
 fn print_json(value: &Value) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
+}
+
+fn compliance_report(
+    dir: &Path,
+    criteria: xs_content::compliance::Criteria,
+    export: Option<PathBuf>,
+) -> Result<Value> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let signal = Arc::clone(&stop);
+    ctrlc::set_handler(move || signal.store(true, std::sync::atomic::Ordering::Release))?;
+    let export = export.map(absolute).transpose()?;
+    Ok(serde_json::to_value(xs_content::compliance::scan(
+        dir,
+        criteria,
+        export.as_deref(),
+        &stop,
+    )?)?)
 }
 fn main() {
     if let Err(error) = run() {
@@ -449,6 +479,18 @@ fn run() -> Result<()> {
             offset,
             semantic,
         } => {
+            if let Some(scope) = xs_query::ComplianceScope::from_query(&query)? {
+                ensure!(!semantic, "巡检条件只使用本地规则");
+                return print_json(&compliance_report(
+                    &dir,
+                    xs_content::compliance::Criteria {
+                        scope,
+                        limit,
+                        offset,
+                    },
+                    None,
+                )?);
+            }
             let mut reader = xs_content::ContentReader::new(&dir);
             let options = xs_content::SearchOptions {
                 limit,
@@ -463,6 +505,24 @@ fn run() -> Result<()> {
             };
             xs_content::validate_response(&dir, &response)?;
             serde_json::to_value(response)?
+        }
+        Command::Compliance {
+            scope,
+            export,
+            limit,
+            offset,
+        } => {
+            let scope = xs_query::ComplianceScope::from_query(&format!("compliance:{scope}"))?
+                .expect("命令行已验证巡检范围");
+            compliance_report(
+                &dir,
+                xs_content::compliance::Criteria {
+                    scope,
+                    limit,
+                    offset,
+                },
+                export,
+            )?
         }
         Command::ContentSelfTest { query } => {
             let mut reader = xs_content::ContentReader::new(&dir);
@@ -501,6 +561,17 @@ fn run() -> Result<()> {
             offset,
             timeout_ms,
         } => {
+            if let Some(scope) = xs_query::ComplianceScope::from_query(&query)? {
+                return print_json(&compliance_report(
+                    &dir,
+                    xs_content::compliance::Criteria {
+                        scope,
+                        limit,
+                        offset,
+                    },
+                    None,
+                )?);
+            }
             let index = operations::load_index(&dir)?;
             let response = index.search(
                 &query,

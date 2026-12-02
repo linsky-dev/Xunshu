@@ -137,6 +137,11 @@ pub fn open_local_read(path: &Path) -> Result<std::fs::File> {
     imp::open_read(path)
 }
 
+/// 为取证摘要读取已验证对象，要求操作系统为该句柄禁用访问时间更新。
+pub fn open_local_read_preserve_atime(path: &Path) -> Result<std::fs::File> {
+    imp::open_read_preserve_atime(path)
+}
+
 /// Creates a new read/write regular file under a verified, pinned local parent.
 /// Existing objects (including links) are refused. The parent must exist.
 /// Callers needing rollback-safe streaming should use write_local_new instead.
@@ -486,6 +491,12 @@ pub(crate) mod imp {
         }
     }
     pub fn open_read(path: &Path) -> Result<File> {
+        open_read_with(path, 0)
+    }
+    pub fn open_read_preserve_atime(path: &Path) -> Result<File> {
+        open_read_with(path, libc::O_NOATIME)
+    }
+    fn open_read_with(path: &Path, flags: i32) -> Result<File> {
         let node = resolve(path, false)?
             .ok_or_else(|| io_error(path, std::io::Error::from(std::io::ErrorKind::NotFound)))?;
         if !node.is_file() {
@@ -496,7 +507,11 @@ pub(crate) mod imp {
         // Reopen the verified inode itself, not a mutable user path. The proc link
         // is a kernel-owned descriptor reference and cannot redirect to another inode.
         let descriptor = PathBuf::from(format!("/proc/self/fd/{}", node.fd.as_raw_fd()));
-        File::open(&descriptor).map_err(|e| io_error(path, e))
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(&descriptor)
+            .map_err(|e| io_error(path, e))
     }
     pub fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
         let file = open_read(path)?;
@@ -939,14 +954,15 @@ pub(crate) mod imp {
     use std::fs::{File, OpenOptions};
     use std::io::Read;
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Foundation::{FILETIME, GENERIC_READ};
     use windows_sys::Win32::Storage::FileSystem::{
         FileDispositionInfo, FileRenameInfo, GetDriveTypeW, GetFileInformationByHandle,
-        MoveFileExW, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
+        MoveFileExW, SetFileInformationByHandle, SetFileTime, BY_HANDLE_FILE_INFORMATION, DELETE,
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
         FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
     pub(crate) struct Guard {
         pub handles: Vec<File>,
@@ -1042,6 +1058,12 @@ pub(crate) mod imp {
         Ok(())
     }
     pub fn open_read(path: &Path) -> Result<File> {
+        open_read_with(path, false)
+    }
+    pub fn open_read_preserve_atime(path: &Path) -> Result<File> {
+        open_read_with(path, true)
+    }
+    fn open_read_with(path: &Path, preserve_atime: bool) -> Result<File> {
         // Ancestors remain locked against mutation until the content handle opens.
         // The returned file itself denies sharing for writes/deletes and is pinned.
         let held = guard(path, false)?;
@@ -1059,18 +1081,43 @@ pub(crate) mod imp {
                 "Offline placeholder or directory refused".into(),
             ));
         }
-        let file = OpenOptions::new()
-            .read(true)
+        let mut options = OpenOptions::new();
+        options
+            .access_mode(
+                GENERIC_READ
+                    | if preserve_atime {
+                        FILE_WRITE_ATTRIBUTES
+                    } else {
+                        0
+                    },
+            )
             .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL)
-            .open(path)
-            .map_err(|e| io_error(path, e))?;
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL);
+        let file = options.open(path).map_err(|e| io_error(path, e))?;
         let info = file_info(&file, path)?;
         if info.dwFileAttributes
             & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY | RECALL_MASK)
             != 0
         {
             return Err(PlatformError::InvalidPath("Regular file required".into()));
+        }
+        // 全一值只阻止此句柄自动更新 atime，不设置现有的任一时间戳。
+        if preserve_atime {
+            let keep = FILETIME {
+                dwLowDateTime: u32::MAX,
+                dwHighDateTime: u32::MAX,
+            };
+            if unsafe {
+                SetFileTime(
+                    file.as_raw_handle(),
+                    std::ptr::null(),
+                    &keep,
+                    std::ptr::null(),
+                )
+            } == 0
+            {
+                return Err(io_error(path, std::io::Error::last_os_error()));
+            }
         }
         Ok(file)
     }
@@ -1316,6 +1363,9 @@ mod imp {
         unsupported()
     }
     pub fn open_read(_: &Path) -> Result<std::fs::File> {
+        unsupported()
+    }
+    pub fn open_read_preserve_atime(_: &Path) -> Result<std::fs::File> {
         unsupported()
     }
     pub fn read_file(_: &Path, _: usize) -> Result<Vec<u8>> {
