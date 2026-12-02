@@ -13,11 +13,12 @@ use std::{
     io::{Cursor, Read},
     sync::atomic::AtomicBool,
 };
-use xs_inference::{Assets, Ocr, TextLine};
+use xs_inference::{DocumentOcr, Preprocess, TextLine};
 use zip::ZipArchive;
 
 mod archives;
 mod ofd;
+mod pdf_raster;
 pub(crate) use archives::content_limit as archive_content_limit;
 
 pub(crate) const MAX_INPUT: usize = 32 * 1024 * 1024;
@@ -155,7 +156,7 @@ pub(crate) fn extract(
     extension: &str,
     bytes: &[u8],
     ocr: bool,
-    recognizer: &mut Option<Ocr>,
+    recognizer: &mut DocumentOcr,
 ) -> Result<Vec<Segment>> {
     ensure!(bytes.len() <= MAX_INPUT, "文档大小超出抽取预算");
     let mut result = Segments::default();
@@ -185,8 +186,8 @@ pub(crate) fn extract(
         }
         "zip" | "tar" | "7z" => archives::extract(extension, bytes, &mut result)?,
         image if ocr && is_image(image) => {
-            let recognizer = load_ocr(recognizer)?;
-            let lines = recognizer.recognize(bytes, &AtomicBool::new(false))?;
+            let lines =
+                recognizer.recognize(bytes, Preprocess::configured()?, &AtomicBool::new(false))?;
             for TextLine {
                 text,
                 x,
@@ -355,11 +356,12 @@ fn html(text: &str, result: &mut Segments) -> Result<()> {
     result.add(&visible, Location::Text { line: 1 })
 }
 
-fn pdf(bytes: &[u8], ocr: bool, recognizer: &mut Option<Ocr>, result: &mut Segments) -> Result<()> {
+fn pdf(bytes: &[u8], ocr: bool, recognizer: &mut DocumentOcr, result: &mut Segments) -> Result<()> {
     let document = lopdf::Document::load_mem(bytes)?;
     ensure!(!document.is_encrypted(), "不支持加密 PDF 的正文抽取");
     let pages = document.get_pages();
     ensure!(pages.len() <= MAX_SEGMENTS, "PDF 页数超出抽取预算");
+    let mut rasterizer = None;
     for (number, id) in pages {
         let text = document.extract_text(&[number])?;
         // 混合页面既可能有可提取文字，也可能有扫描图片，二者都需要收录。
@@ -368,17 +370,86 @@ fn pdf(bytes: &[u8], ocr: bool, recognizer: &mut Option<Ocr>, result: &mut Segme
             result.add(&text, Location::Page { number })?;
         }
         if ocr {
-            scan_page(&document, id, number, recognizer, result)?;
+            let short_text = text
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .take(15)
+                .count()
+                < 15;
+            let images = drawn_images(&document, id)?;
+            if short_text && has_large_scan_image(&document, &images) {
+                let raster = rasterizer
+                    .get_or_insert_with(|| pdf_raster::parse(bytes))
+                    .as_ref();
+                if let Some(image) = raster.and_then(|raster| pdf_raster::render(raster, number)) {
+                    let configured = Preprocess::configured()?;
+                    let preprocess = if configured == Preprocess::Original {
+                        Preprocess::Grayscale
+                    } else {
+                        configured
+                    };
+                    let lines =
+                        recognizer.recognize_image(image, preprocess, &AtomicBool::new(false))?;
+                    if !lines.is_empty() {
+                        let from = result.parts.len();
+                        append_pdf_ocr(result, number, 0, lines)?;
+                        let mut seen: BTreeSet<_> = result.parts[from..]
+                            .iter()
+                            .map(|segment| ocr_key(&segment.text))
+                            .collect();
+                        let mut embedded = Segments::default();
+                        if scan_page(
+                            &document,
+                            images,
+                            number,
+                            short_text,
+                            recognizer,
+                            &mut embedded,
+                        )
+                        .is_ok()
+                        {
+                            for item in embedded.parts {
+                                if seen.insert(ocr_key(&item.text)) {
+                                    result.add(&item.text, item.location)?;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            scan_page(&document, images, number, short_text, recognizer, result)?;
         }
     }
     Ok(())
 }
 
-fn load_ocr(recognizer: &mut Option<Ocr>) -> Result<&mut Ocr> {
-    if recognizer.is_none() {
-        *recognizer = Some(Ocr::new(&Assets::installed()?)?);
-    }
-    recognizer.as_mut().context("OCR 未就绪")
+fn ocr_key(text: &str) -> String {
+    xs_query::fold(text)
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect()
+}
+
+fn has_large_scan_image(document: &lopdf::Document, images: &[lopdf::ObjectId]) -> bool {
+    images.iter().any(|id| {
+        document
+            .get_object(*id)
+            .and_then(lopdf::Object::as_stream)
+            .is_ok_and(|image| {
+                let width = image
+                    .dict
+                    .get(b"Width")
+                    .and_then(lopdf::Object::as_i64)
+                    .unwrap_or(0);
+                let height = image
+                    .dict
+                    .get(b"Height")
+                    .and_then(lopdf::Object::as_i64)
+                    .unwrap_or(0);
+                width.max(height) >= 640 && width.min(height) >= 400
+            })
+    })
 }
 
 // PDF resources are inheritable, and images may be drawn inside Form XObjects.
@@ -521,12 +592,13 @@ fn drawn_images(document: &lopdf::Document, page: lopdf::ObjectId) -> Result<Vec
 
 fn scan_page(
     document: &lopdf::Document,
-    page: lopdf::ObjectId,
+    images: Vec<lopdf::ObjectId>,
     number: u32,
-    recognizer: &mut Option<Ocr>,
+    short_text: bool,
+    recognizer: &mut DocumentOcr,
     result: &mut Segments,
 ) -> Result<()> {
-    for (index, id) in drawn_images(document, page)?.into_iter().enumerate() {
+    for (index, id) in images.into_iter().enumerate() {
         let image = document.get_object(id)?.as_stream()?;
         let width = u32::try_from(image.dict.get(b"Width")?.as_i64()?)?;
         let height = u32::try_from(image.dict.get(b"Height")?.as_i64()?)?;
@@ -535,7 +607,14 @@ fn scan_page(
             width > 0 && height > 0 && pixels <= 32 * 1024 * 1024,
             "扫描 PDF 图像像素数超出预算"
         );
-        let recognizer = load_ocr(recognizer)?;
+        let mut preprocess = Preprocess::configured()?;
+        if preprocess == Preprocess::Original
+            && short_text
+            && width.max(height) >= 640
+            && width.min(height) >= 400
+        {
+            preprocess = Preprocess::Grayscale;
+        }
         let cancel = AtomicBool::new(false);
         let filters = if image.dict.has(b"Filter") {
             image.filters()?
@@ -543,7 +622,7 @@ fn scan_page(
             Vec::new()
         };
         let lines = if matches!(filters.as_slice(), [filter] if *filter == b"DCTDecode") {
-            recognizer.recognize(&image.content, &cancel)?
+            recognizer.recognize(&image.content, preprocess, &cancel)?
         } else {
             let bytes = decoded_stream(image)?;
             ensure!(
@@ -561,29 +640,39 @@ fn scan_page(
                 ),
                 _ => bail!("不支持此扫描 PDF 图像颜色空间或像素布局"),
             };
-            recognizer.recognize_image(source, &cancel)?
+            recognizer.recognize_image(source, preprocess, &cancel)?
         };
-        for TextLine {
-            text,
-            x,
-            y,
-            width,
-            height,
-            ..
-        } in lines
-        {
-            result.add(
-                &text,
-                Location::PageRegion {
-                    number,
-                    image: index as u32 + 1,
-                    x,
-                    y,
-                    width,
-                    height,
-                },
-            )?;
-        }
+        append_pdf_ocr(result, number, index as u32 + 1, lines)?;
+    }
+    Ok(())
+}
+
+fn append_pdf_ocr(
+    result: &mut Segments,
+    number: u32,
+    image: u32,
+    lines: Vec<TextLine>,
+) -> Result<()> {
+    for TextLine {
+        text,
+        x,
+        y,
+        width,
+        height,
+        ..
+    } in lines
+    {
+        result.add(
+            &text,
+            Location::PageRegion {
+                number,
+                image,
+                x,
+                y,
+                width,
+                height,
+            },
+        )?;
     }
     Ok(())
 }
@@ -1275,7 +1364,7 @@ mod ods_budget_tests {
     }
 
     fn extract_rows(rows: &str) -> Result<Vec<Segment>> {
-        extract("ods", &ods_bytes(rows)?, false, &mut None)
+        extract("ods", &ods_bytes(rows)?, false, &mut DocumentOcr::default())
     }
 
     #[test]
@@ -1380,7 +1469,7 @@ mod xlsx_sparse_tests {
             zip.write_all(text.as_bytes()).unwrap();
         }
         let bytes = zip.finish().unwrap().into_inner();
-        extract("xlsx", &bytes, false, &mut None)
+        extract("xlsx", &bytes, false, &mut DocumentOcr::default())
     }
 
     #[test]
@@ -1488,6 +1577,18 @@ mod pdf_image_tests {
         let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
         doc.trailer.set("Root", catalog);
         (doc, page, direct, nested, form)
+    }
+
+    #[test]
+    fn scanned_pdf_rasterizer_accepts_local_in_memory_pages() {
+        let (mut document, _, _, _, _) = fixture();
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        let renderer = pdf_raster::parse(&bytes).unwrap();
+        let image = pdf_raster::render(&renderer, 1).unwrap();
+        assert!((1..=1500).contains(&image.width()) && (1..=1500).contains(&image.height()));
+        assert!(pdf_raster::render(&renderer, 0).is_none());
+        assert!(pdf_raster::render(&renderer, 2).is_none());
     }
 
     #[test]

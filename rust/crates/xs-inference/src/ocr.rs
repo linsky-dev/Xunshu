@@ -13,6 +13,17 @@ const MAX_SIDE: u32 = 960;
 const RECOGNITION_HEIGHT: u32 = 48;
 const MAX_LINES: usize = 512;
 
+pub(crate) fn decode_image(bytes: &[u8]) -> Result<DynamicImage> {
+    ensure!(bytes.len() <= MAX_IMAGE_BYTES, "图片超过 OCR 输入上限");
+    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    reader.limits(limits);
+    Ok(reader.decode()?)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TextLine {
     pub text: String,
@@ -55,14 +66,7 @@ impl Ocr {
 
     pub fn recognize(&mut self, bytes: &[u8], cancel: &AtomicBool) -> Result<Vec<TextLine>> {
         ensure!(!cancel.load(Ordering::Relaxed), "OCR 已取消");
-        ensure!(bytes.len() <= MAX_IMAGE_BYTES, "图片超过 OCR 输入上限");
-        let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-        let mut limits = Limits::default();
-        limits.max_image_width = Some(8192);
-        limits.max_image_height = Some(8192);
-        limits.max_alloc = Some(96 * 1024 * 1024);
-        reader.limits(limits);
-        self.recognize_image(reader.decode()?, cancel)
+        self.recognize_image(decode_image(bytes)?, cancel)
     }
 
     pub fn recognize_image(

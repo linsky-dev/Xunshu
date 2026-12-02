@@ -238,6 +238,10 @@ fn content_index_token(settings: &Settings) -> Result<String> {
     // Retain the OCR-specific semantic version in addition to the common one.
     if settings.ocr_enabled {
         hash.update(b"\0pdf-drawn-images-v2");
+        hash.update(b"\0ocr-dual-preprocess-v1");
+        hash.update(xs_inference::DocumentOcr::backend_id()?.as_bytes());
+        hash.update(b"\0");
+        hash.update(xs_inference::Preprocess::configured()?.id().as_bytes());
     }
     Ok(format!("{:x}", hash.finalize()))
 }

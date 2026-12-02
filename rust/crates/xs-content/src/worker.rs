@@ -10,7 +10,7 @@ use std::{
     process::Command,
     sync::atomic::AtomicBool,
 };
-use xs_inference::Ocr;
+use xs_inference::DocumentOcr;
 
 const MAX_EXTENSION: usize = 16;
 
@@ -71,7 +71,7 @@ pub fn extract_worker_with_ocr(
     ensure!(extract::supports(extension, ocr), "不支持的正文格式");
     let mut bytes = Vec::new();
     input.take(MAX_INPUT as u64 + 1).read_to_end(&mut bytes)?;
-    let frame = encode_document(extension, &bytes, ocr, &mut None)?;
+    let frame = encode_document(extension, &bytes, ocr, &mut DocumentOcr::default())?;
     output.write_all(&frame)?;
     output.flush()?;
     Ok(())
@@ -81,7 +81,7 @@ fn encode_document(
     extension: &str,
     bytes: &[u8],
     ocr: bool,
-    recognizer: &mut Option<Ocr>,
+    recognizer: &mut DocumentOcr,
 ) -> Result<Vec<u8>> {
     let response = match extract::extract(extension, bytes, ocr, recognizer) {
         Ok(segments) => Response::Complete { segments },
@@ -102,7 +102,7 @@ pub fn extract_worker_serve(mut input: impl Read, mut output: impl Write) -> Res
         Ok(())
     }
     write_frame(&mut output, b"XS-CONTENT/1")?;
-    let mut recognizer = None;
+    let mut recognizer = DocumentOcr::default();
     loop {
         let mut header = [0_u8; 6];
         if input.read(&mut header[..1])? == 0 {

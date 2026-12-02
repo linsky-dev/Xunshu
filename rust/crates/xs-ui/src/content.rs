@@ -933,7 +933,13 @@ fn location(value: &Location) -> String {
             x,
             y,
             ..
-        } => format!("第 {number} 页 · 图片 {image} · 坐标 {x}, {y}"),
+        } => {
+            if *image == 0 {
+                format!("第 {number} 页 · 整页文字 · 坐标 {x}, {y}")
+            } else {
+                format!("第 {number} 页 · 图片 {image} · 坐标 {x}, {y}")
+            }
+        }
         Location::ImageRegion { x, y, .. } => format!("图片文字 · 坐标 {x}, {y}"),
         Location::Cell { sheet, address } => format!("工作表 {sheet} · {address}"),
         Location::Metadata { field } => format!("文件属性 · {field}"),

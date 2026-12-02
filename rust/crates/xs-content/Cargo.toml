@@ -14,6 +14,7 @@ calamine = { version = "=0.38.0", default-features = false }
 csv = "1"
 encoding_rs = "0.8"
 fs2 = "0.4"
+hayro = { version = "=0.4.0", default-features = false }
 image = { version = "0.25", default-features = false }
 lopdf = { version = "=0.42.0", default-features = false }
 office_oxide = { version = "=0.1.17", default-features = false }

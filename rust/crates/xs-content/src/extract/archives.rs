@@ -92,7 +92,12 @@ impl Visitor<'_> {
                 self.body_limit,
             )?;
         } else {
-            for segment in super::extract(&extension, &bytes, false, &mut None)? {
+            for segment in super::extract(
+                &extension,
+                &bytes,
+                false,
+                &mut xs_inference::DocumentOcr::default(),
+            )? {
                 self.result
                     .add(&segment.text, location(Some(Box::new(segment.location))))?;
             }

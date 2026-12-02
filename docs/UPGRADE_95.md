@@ -45,11 +45,17 @@ ZIP、TAR、7z 成员名称可在正文入口和统一搜索中检索。命中�
 
 自动收录会在下次正文校准时补建新格式。对正文抽取或预览无法保留源文件访问时间的情况，应用会报告读取受限。格式依据 [国家密码管理局 GB/T 33190-2016](https://www.oscca.gov.cn/sca/ztpd/2017-04/19/content_1012652.shtml)。
 
+## M2.2 离线 OCR 与扫描 PDF
+
+无可信 Windows 包身份时，截图与扫描 PDF 使用随安装载荷提供的 ONNX 模型。在有包身份且系统已安装识别语言的 Windows 工作进程中，代码优先尝试 Windows 系统 OCR。标准安装包继续使用离线模型。Windows 系统轨的无模型识别和签名部署仍待验收。[Windows OCR 的包身份要求](https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr)
+
+正文少于 15 个非空白字符且包含较大图像的 PDF 页会先在工作进程内渲染成灰度图，识别结果保留页码；混合页继续收录文本和页内图像。可通过 `XUNSHU_OCR_PREPROCESS` 选用 `gray`、`red-stamp` 或 `binary`，默认 `original`。将 `XUNSHU_OCR_BACKEND` 设为 `enhanced` 可固定使用 ONNX。修改后重启应用并校准正文索引。
+
 ## 后续验收
 
 | 里程碑 | 进度 |
 | --- | --- |
-| M2.2 双轨 OCR | Windows 系统轨需要可信 MSIX 包身份与本地语言组件 |
+| M2.2 Windows 系统轨 | 身份检测与回退已验证。无模型正向与签名部署待验证 |
 | M3 渐进检索及公文查询 | 待实现和测量三层返回、发文字号与版本簇 |
 | M4 桌面集成 | 待通过文件对话框、原生拖出与预览验收 |
 | M5 连接器和汇编篮 | 待按权限边界实施。内网大模型接入已移出本轮范围 |

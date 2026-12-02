@@ -1,5 +1,11 @@
 # 寻枢 Rust 历史验证与当前版本差异
 
+## 95+ 升级 M2.2 扫描 PDF 与离线 OCR
+
+2026-12-02，Windows 11 和 WSL Debian 用正常受限的正文工作进程收录一个合成截图和一个大图单页 PDF。两份文档均可搜索，PDF 结果定位到第 1 页整页 OCR。Debian 在独立网络命名空间验证。两份文件从重建到查到的调试构建单次样本耗时分别为 Windows 3.08 秒、Debian 5.57 秒。此项同时计入进程启动和本地模型初始化，未通过 3 秒目标。红章样本验证了处理链路与颜色变换，缺少真实材料上的识别率对照。
+
+Windows 系统 OCR 代码已接入，普通 Win32 无包身份时跳过系统 OCR。针对拥有可信包身份的安装环境，原生无模型中英文识别、耗时及部署周期仍待证实。[微软支持条件](https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr)
+
 ## 95+ 升级 M2.1 政务格式和压缩包
 
 2026-12-02，Windows 11 与 WSL Debian 的 Rustfmt、严格 Clippy 和全工作区测试通过。六组政务格式测试由真实正文工作进程运行，核验 OFD 页面次序与页码、文档引用越界拒绝、旧版 DOC/XLS/PPT、Office 兼容的 WPS/ET/DPS、嵌套 ZIP、TAR 链接跳过及 7z。旧版 Office 样本由合成文本经本机 LibreOffice 生成。WPS 厂商私有变体与真实业务 OFD 样本待补。测试使用 [国家标准 GB/T 33190-2016](https://openstd.samr.gov.cn/bzgk/std/newGbInfo?hcno=3AF6682D939116B6F5EED53D01A9DB5D) 的 OFD 主清单、文档清单与页文本结构。
