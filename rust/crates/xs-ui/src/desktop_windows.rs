@@ -691,7 +691,7 @@ impl Host {
         if let Some(result) = finished {
             self.watch_paused = !result
                 .as_ref()
-                .is_ok_and(|summary| summary.published && !summary.cancelled);
+                .is_ok_and(crate::ScanSummary::completed_publication);
             self.watch_retry = Instant::now() + Duration::from_secs(2);
             self.scan_finished = Some(result);
             self.scan = None;
