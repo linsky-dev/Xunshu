@@ -179,6 +179,44 @@ impl Pane {
             .default_width(500.0)
             .vscroll(true)
             .show(ctx, |ui| {
+                ui.label(egui::RichText::new("为什么搜不到").strong());
+                let path = ui.add(
+                    egui::TextEdit::singleline(&mut self.probe_path)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("粘贴要排查的本地文件完整路径"),
+                );
+                if std::mem::take(&mut self.focus_probe) {
+                    path.request_focus();
+                    path.scroll_to_me(Some(egui::Align::Min));
+                }
+                if path.changed() {
+                    self.probe_result = None;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.probe_path.trim().is_empty(),
+                            egui::Button::new("排查路径"),
+                        )
+                        .clicked()
+                    {
+                        self.probe_result = Some(diagnose_missing_path(
+                            Path::new(self.probe_path.trim()),
+                            settings,
+                            dir,
+                        ));
+                    }
+                    if ui
+                        .add_enabled(settings.is_some(), egui::Button::new("搜索范围与设置"))
+                        .clicked()
+                    {
+                        action = Action::Configure;
+                    }
+                });
+                if let Some(result) = &self.probe_result {
+                    ui.label(result);
+                }
+                ui.separator();
                 if let Some(snapshot) = &self.snapshot {
                     show_report(ui, snapshot, current_generation);
                     if self.pending.is_some() || self.error.is_some() {
@@ -257,41 +295,6 @@ impl Pane {
                         self.notice = None;
                         self.error = Some("请输入新诊断文件的本地绝对路径。");
                     }
-                }
-                ui.separator();
-                ui.label("为什么搜不到？输入任意本地文件路径，核对范围、排除规则及文件系统状态：");
-                let path = ui.add(
-                    egui::TextEdit::singleline(&mut self.probe_path)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("输入需要排查的本地文件绝对路径"),
-                );
-                if std::mem::take(&mut self.focus_probe) {
-                    path.request_focus();
-                }
-                if path.changed() {
-                    self.probe_result = None;
-                }
-                if ui
-                    .add_enabled(
-                        !self.probe_path.trim().is_empty(),
-                        egui::Button::new("排查路径"),
-                    )
-                    .clicked()
-                {
-                    self.probe_result = Some(diagnose_missing_path(
-                        Path::new(self.probe_path.trim()),
-                        settings,
-                        dir,
-                    ));
-                }
-                if let Some(result) = &self.probe_result {
-                    ui.label(result);
-                }
-                if ui
-                    .add_enabled(settings.is_some(), egui::Button::new("搜索范围与设置"))
-                    .clicked()
-                {
-                    action = Action::Configure;
                 }
             });
         self.open = open;
