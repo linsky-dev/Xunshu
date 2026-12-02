@@ -921,8 +921,8 @@ impl Drop for Pane {
     }
 }
 
-fn location(location: &Location) -> String {
-    match location {
+fn location(value: &Location) -> String {
+    match value {
         Location::Text { line } => format!("第 {line} 行"),
         Location::Paragraph { number } => format!("第 {number} 段"),
         Location::Slide { number } => format!("第 {number} 张幻灯片"),
@@ -936,6 +936,11 @@ fn location(location: &Location) -> String {
         } => format!("第 {number} 页 · 图片 {image} · 坐标 {x}, {y}"),
         Location::ImageRegion { x, y, .. } => format!("图片文字 · 坐标 {x}, {y}"),
         Location::Cell { sheet, address } => format!("工作表 {sheet} · {address}"),
+        Location::Metadata { field } => format!("文件属性 · {field}"),
+        Location::ArchiveMember { member, inner } => match inner {
+            Some(inner) => format!("!/{member} · {}", location(inner)),
+            None => format!("!/{member}"),
+        },
     }
 }
 

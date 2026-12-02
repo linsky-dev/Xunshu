@@ -42,8 +42,9 @@ pub fn category_extensions(key: &str) -> Option<&'static [&'static str]> {
             "aac", "aiff", "alac", "ape", "flac", "m4a", "mid", "mp3", "ogg", "opus", "wav", "wma",
         ]),
         "document" | "doc" => Some(&[
-            "csv", "doc", "docm", "docx", "epub", "htm", "html", "md", "odf", "odp", "ods", "odt",
-            "pdf", "ppt", "pptm", "pptx", "rtf", "txt", "wps", "xls", "xlsm", "xlsx",
+            "csv", "doc", "docm", "docx", "dps", "epub", "et", "htm", "html", "md", "ofd", "odf",
+            "odp", "ods", "odt", "pdf", "ppt", "pptm", "pptx", "rtf", "txt", "wps", "xls", "xlsm",
+            "xlsx",
         ]),
         "executable" | "exe" => Some(&["appimage", "bat", "cmd", "com", "exe", "msi", "ps1", "sh"]),
         "picture" | "pic" => Some(&[

@@ -3,7 +3,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use calamine::{
     expand_shared_formula, open_workbook_from_rs, Data, DataRef, Dimensions, Ods, Range,
-    Reader as WorkbookReader, SheetType, Xlsx, XlsxFormulaMetadata,
+    Reader as WorkbookReader, SheetType, Xls, Xlsx, XlsxFormulaMetadata,
 };
 use quick_xml::{events::Event, Reader, XmlVersion};
 use scraper::{Html, Node};
@@ -15,6 +15,10 @@ use std::{
 };
 use xs_inference::{Assets, Ocr, TextLine};
 use zip::ZipArchive;
+
+mod archives;
+mod ofd;
+pub(crate) use archives::content_limit as archive_content_limit;
 
 pub(crate) const MAX_INPUT: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_WORKER_OUTPUT: usize = 16 * 1024 * 1024;
@@ -57,6 +61,14 @@ pub enum Location {
     Cell {
         sheet: String,
         address: String,
+    },
+    Metadata {
+        field: String,
+    },
+    ArchiveMember {
+        member: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        inner: Option<Box<Location>>,
     },
 }
 
@@ -113,6 +125,7 @@ impl Segments {
 
 pub(crate) const TEXT_EXTENSIONS: &[&str] = &[
     "txt", "md", "markdown", "htm", "html", "docx", "pptx", "xlsx", "odt", "odp", "ods", "pdf",
+    "ofd", "doc", "xls", "ppt", "wps", "et", "dps", "zip", "tar", "7z",
 ];
 pub(crate) const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "tif", "tiff", "webp"];
 
@@ -166,6 +179,11 @@ pub(crate) fn extract(
             workbook(book, &mut result)?;
         }
         "pdf" => pdf(bytes, ocr, recognizer, &mut result)?,
+        "ofd" => ofd::extract(bytes, &mut result)?,
+        "doc" | "xls" | "ppt" | "wps" | "et" | "dps" => {
+            legacy_office(extension, bytes, &mut result)?
+        }
+        "zip" | "tar" | "7z" => archives::extract(extension, bytes, &mut result)?,
         image if ocr && is_image(image) => {
             let recognizer = load_ocr(recognizer)?;
             let lines = recognizer.recognize(bytes, &AtomicBool::new(false))?;
@@ -192,6 +210,100 @@ pub(crate) fn extract(
         _ => bail!("不支持的正文格式"),
     }
     Ok(result.parts)
+}
+
+fn legacy_office(extension: &str, bytes: &[u8], result: &mut Segments) -> Result<()> {
+    let extension = match extension {
+        "wps" => "doc",
+        "et" => "xls",
+        "dps" => "ppt",
+        extension => extension,
+    };
+    if bytes.starts_with(b"PK") {
+        return match extension {
+            "doc" => office("docx", bytes, result),
+            "ppt" => office("pptx", bytes, result),
+            "xls" => {
+                check_archive(bytes)?;
+                let book: Xlsx<_> = open_workbook_from_rs(Cursor::new(bytes))?;
+                xlsx_workbook(book, result)
+            }
+            _ => unreachable!(),
+        };
+    }
+    ensure!(
+        bytes.starts_with(&[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]),
+        "不支持的 WPS 或旧版 Office 容器"
+    );
+    match extension {
+        "doc" => {
+            let doc = office_oxide::doc::DocDocument::from_reader(Cursor::new(bytes))?;
+            ensure!(doc.text_complete(), "旧版 Word 正文不完整");
+            for (index, text) in doc.plain_text().split('\n').enumerate() {
+                result.add(
+                    text,
+                    Location::Paragraph {
+                        number: index as u32 + 1,
+                    },
+                )?;
+            }
+            add_legacy_metadata(doc.summary_properties(), result)?;
+        }
+        "ppt" => {
+            let deck = office_oxide::ppt::PptDocument::from_reader(Cursor::new(bytes))?;
+            ensure!(deck.text_complete(), "旧版演示正文不完整");
+            for (index, slide) in deck.slides.iter().enumerate() {
+                let text = slide
+                    .text_runs
+                    .iter()
+                    .map(|run| run.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                result.add(
+                    &text,
+                    Location::Slide {
+                        number: index as u32 + 1,
+                    },
+                )?;
+            }
+            add_legacy_metadata(deck.summary_properties(), result)?;
+        }
+        "xls" => {
+            let book: Xls<_> = open_workbook_from_rs(Cursor::new(bytes))?;
+            workbook(book, result)?;
+            let mut file = office_oxide::cfb::CfbReader::new(Cursor::new(bytes))?;
+            add_legacy_metadata(
+                office_oxide::cfb::read_document_properties(&mut file).as_ref(),
+                result,
+            )?;
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+fn add_legacy_metadata(
+    properties: Option<&office_oxide::cfb::SummaryProperties>,
+    result: &mut Segments,
+) -> Result<()> {
+    if let Some(properties) = properties {
+        for (field, value) in [
+            ("标题", &properties.title),
+            ("主题", &properties.subject),
+            ("作者", &properties.author),
+            ("关键词", &properties.keywords),
+        ] {
+            if let Some(value) = value {
+                result.add(
+                    value,
+                    Location::Metadata {
+                        field: field.to_owned(),
+                    },
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn html(text: &str, result: &mut Segments) -> Result<()> {

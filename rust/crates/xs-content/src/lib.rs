@@ -229,6 +229,11 @@ fn content_index_token(settings: &Settings) -> Result<String> {
     hash.update(b"\0xlsx-sparse-v2");
     // Previous ODS snapshots may have accepted silently capped repeat counts.
     hash.update(b"\0ods-budget-v1");
+    let archive_limit = extract::archive_content_limit()?;
+    if archive_limit != 20 * 1024 * 1024 {
+        hash.update(b"\0archive-content-limit");
+        hash.update((archive_limit as u64).to_le_bytes());
+    }
     // Older OCR snapshots may have silently missed inherited/form images.
     // Retain the OCR-specific semantic version in addition to the common one.
     if settings.ocr_enabled {
@@ -1060,7 +1065,8 @@ fn extract_authorized(
     cancel: &AtomicBool,
 ) -> Result<(FileRevision, Vec<extract::Segment>)> {
     ensure!(policy.allows(dir, path)?, "文件不在正文授权范围");
-    let file = xs_platform::open_local_read(path)?;
+    let file = xs_platform::open_local_read_preserve_atime(path)
+        .context("无法在保留访问时间的条件下读取正文")?;
     ensure!(
         !is_cloud_placeholder(&file),
         "跳过未下载的云盘占位符文件，避免触发自动下载"

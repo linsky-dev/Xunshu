@@ -4536,7 +4536,8 @@ fn read_preview(
     let expected = index
         .record_revision(hit.id)?
         .context("此索引缺少文件版本，请重新扫描后预览")?;
-    let file = xs_platform::open_local_read(path)?;
+    let file = xs_platform::open_local_read_preserve_atime(path)
+        .context("当前权限无法在保留访问时间的条件下预览文件")?;
     ensure!(
         xs_platform::FileRevision::from_file(&file)? == expected,
         "文件在预览前已发生变化"
