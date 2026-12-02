@@ -1,4 +1,6 @@
 //! 本地只读外部数据连接器（严格离线，仅读取用户明确授权的本地文件）。
+pub mod received;
+
 use anyhow::{ensure, Context, Result};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};

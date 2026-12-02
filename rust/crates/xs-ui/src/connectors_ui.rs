@@ -28,6 +28,7 @@ pub(crate) struct ConnectorsPane {
     notice: Option<String>,
     error: Option<String>,
     match_cache: RefCell<Option<ConnectorMatchCache>>,
+    received: Option<Vec<(connectors::received::Candidate, bool)>>,
 }
 
 struct ConnectorMatchCache {
@@ -135,11 +136,17 @@ impl ConnectorsPane {
         }
     }
 
-    pub(crate) fn show(&mut self, ctx: &egui::Context, profile: &Path) {
+    pub(crate) fn show(
+        &mut self,
+        ctx: &egui::Context,
+        profile: &Path,
+        can_enroll: bool,
+    ) -> Vec<xs_platform::Scope> {
         if !self.open {
-            return;
+            return Vec::new();
         }
         let mut open = self.open;
+        let mut selected_scopes = Vec::new();
         egui::Window::new("应用启动器与本地连接器")
             .open(&mut open)
             .default_size([560.0, 440.0])
@@ -162,6 +169,47 @@ impl ConnectorsPane {
                 if let Some(notice) = &self.notice {
                     ui.label(RichText::new(notice).small().color(ACCENT));
                 }
+                ui.collapsing("接收和下载目录", |ui| {
+                    let refresh = ui.small_button("重新发现").clicked();
+                    if self.received.is_none() || refresh {
+                        self.received = Some(
+                            connectors::received::discover()
+                                .into_iter()
+                                .map(|candidate| (candidate, false))
+                                .collect(),
+                        );
+                    }
+                    if let Some(received) = self.received.as_mut() {
+                        if received.is_empty() {
+                            ui.label("未发现常见保存目录，可在搜索范围中添加自定义目录。");
+                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("received_dirs")
+                            .max_height(136.0)
+                            .show(ui, |ui| {
+                                for (candidate, selected) in received.iter_mut() {
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(selected, candidate.application);
+                                        ui.add(egui::Label::new(&candidate.scope.path).truncate())
+                                            .on_hover_text(&candidate.scope.path);
+                                    });
+                                }
+                            });
+                        if ui
+                            .add_enabled(
+                                can_enroll && received.iter().any(|(_, checked)| *checked),
+                                egui::Button::new("收录所选目录"),
+                            )
+                            .clicked()
+                        {
+                            selected_scopes = received
+                                .iter()
+                                .filter(|(_, checked)| *checked)
+                                .map(|(candidate, _)| candidate.scope.clone())
+                                .collect();
+                        }
+                    }
+                });
                 ui.separator();
                 ui.label(
                     RichText::new(format!("本机应用（已发现 {} 个）", self.apps.len())).strong(),
@@ -390,6 +438,7 @@ impl ConnectorsPane {
                 });
             });
         self.open = open;
+        selected_scopes
     }
 }
 

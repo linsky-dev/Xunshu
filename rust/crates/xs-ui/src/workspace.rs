@@ -176,6 +176,25 @@ impl App {
                 ui.add_space(15.0);
                 ui.separator();
                 ui.add_space(10.0);
+                for (label, query, filter, hint) in [
+                    ("最近接收", "file: dm:last30d <path:Downloads | path:下载 | source:wechat | source:dingtalk | source:oa>",
+                        Filter::All, "依据已收录接收目录和最近 30 天修改时间筛选"),
+                    ("微信文件", "source:wechat", Filter::Files, "搜索已收录的微信保存目录"),
+                    ("截图文字", "", Filter::Pictures, "输入截图上的文字，检索已完成 OCR 的图片"),
+                    ("待整理", "dupe:name", Filter::All, "检查同名文件"),
+                ] {
+                    if ui.small_button(label).on_hover_text(hint).clicked() {
+                        self.query = query.into();
+                        self.filter = filter;
+                        self.query_edited();
+                        self.schedule_search(true);
+                        self.focus_query = true;
+                        if query.is_empty() {
+                            self.notice = Some(hint.into());
+                        }
+                    }
+                }
+                ui.add_space(8.0);
                 if ui.small_button("搜索语法").clicked() {
                     self.show_help = !self.show_help;
                 }

@@ -2027,6 +2027,30 @@ impl App {
         self.start_wizard(ctx);
     }
 
+    fn enroll_received(&mut self, ctx: &egui::Context, scopes: Vec<Scope>) {
+        let Some(mut settings) = self.settings.clone() else {
+            return;
+        };
+        let initial = settings.roots.len();
+        for scope in scopes {
+            let path = Path::new(&scope.path);
+            let exists = settings.roots.iter().any(|existing| {
+                let other = Path::new(&existing.path);
+                xs_platform::local_path_within(path, other).unwrap_or(false)
+                    && xs_platform::local_path_within(other, path).unwrap_or(false)
+            });
+            if !exists {
+                settings.roots.push(scope);
+            }
+        }
+        if settings.roots.len() != initial {
+            settings.complete_setup();
+            self.save(ctx, settings, SaveAction::Apply);
+        } else {
+            self.notice = Some("所选目录已在收录范围中。".into());
+        }
+    }
+
     fn setup_recommended(&mut self, ctx: &egui::Context) {
         if self.saving || self.scan_cancel.is_some() {
             return;
@@ -2573,7 +2597,15 @@ impl eframe::App for App {
                 self.main_panel(ctx);
                 self.activity_panel(ctx);
                 self.preview_dialog(ctx);
-                self.connectors.show(ctx, &self.data_dir);
+                let can_enroll = !self.loading
+                    && !self.saving
+                    && self.scan_cancel.is_none()
+                    && self.wizard.is_none()
+                    && self.settings.is_some();
+                let scopes = self.connectors.show(ctx, &self.data_dir, can_enroll);
+                if !scopes.is_empty() {
+                    self.enroll_received(ctx, scopes);
+                }
                 self.content_settings(ctx);
                 self.wizard(ctx);
                 self.utility.show(ctx, &self.data_dir);
