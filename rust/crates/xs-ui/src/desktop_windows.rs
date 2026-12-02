@@ -1709,15 +1709,49 @@ fn file_dialog_edit(hwnd: HWND) -> Option<HWND> {
         } else {
             file_name
         };
+        let edit_name = wide("Edit");
+        let combo_name = wide("ComboBox");
         if combo_ex.is_null() {
+            // 现代“另存为”的文件名下拉框由 DirectUI 承载，地址栏和搜索框位于其他分支。
+            if GetDlgItem(hwnd, IDOK).is_null() {
+                return None;
+            }
+            let view = FindWindowExW(
+                hwnd,
+                null_mut(),
+                wide("DUIViewWndClassName").as_ptr(),
+                null(),
+            );
+            if view.is_null() {
+                return None;
+            }
+            let direct_ui = FindWindowExW(view, null_mut(), wide("DirectUIHWND").as_ptr(), null());
+            if direct_ui.is_null() {
+                return None;
+            }
+            let sink_name = wide("FloatNotifySink");
+            let mut sink = null_mut();
+            for _ in 0..16 {
+                sink = FindWindowExW(direct_ui, sink, sink_name.as_ptr(), null());
+                if sink.is_null() {
+                    return None;
+                }
+                let combo = FindWindowExW(sink, null_mut(), combo_name.as_ptr(), null());
+                if combo.is_null() || IsWindowVisible(combo) == 0 {
+                    continue;
+                }
+                let edit = FindWindowExW(combo, null_mut(), edit_name.as_ptr(), null());
+                if !edit.is_null() && GetDlgCtrlID(edit) == 1001 && IsWindowVisible(edit) != 0 {
+                    return Some(edit);
+                }
+            }
             return None;
         }
-        let edit_name = wide("Edit");
         let direct = FindWindowExW(combo_ex, null_mut(), edit_name.as_ptr(), null());
         if !direct.is_null() {
             return Some(direct);
         }
-        let combo = FindWindowExW(combo_ex, null_mut(), wide("ComboBox").as_ptr(), null());
+        let combo = FindWindowExW(combo_ex, null_mut(), combo_name.as_ptr(), null());
         let edit = if combo.is_null() {
             null_mut()
         } else {
