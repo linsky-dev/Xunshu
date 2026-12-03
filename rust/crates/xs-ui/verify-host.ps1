@@ -10,6 +10,7 @@ param(
     [switch]$CheckCategoryFilters,
     [switch]$CheckFolderRefresh,
     [switch]$CheckPartialScan,
+    [switch]$CheckVersionPaging,
     [string]$FixtureRoot = ''
 )
 
@@ -22,7 +23,7 @@ $cliPath = (Resolve-Path -LiteralPath $Cli).Path
 if ([IO.Path]::GetDirectoryName($uiPath) -ne [IO.Path]::GetDirectoryName($cliPath)) {
     throw 'xs-ui.exe 和 xunshu.exe 必须位于同一构建目录。'
 }
-if ($CheckAccessibility -or $CheckDiagnostics -or $CheckWizard -or $CheckCategoryFilters -or $CheckFolderRefresh -or $CheckPartialScan) {
+if ($CheckAccessibility -or $CheckDiagnostics -or $CheckWizard -or $CheckCategoryFilters -or $CheckFolderRefresh -or $CheckPartialScan -or $CheckVersionPaging) {
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 }
 
@@ -231,6 +232,19 @@ $documents = Join-Path $fixture 'documents'
 $profile = Join-Path $fixture 'profile'
 $null = New-Item -ItemType Directory -Path $documents, $profile
 [IO.File]::WriteAllText((Join-Path $documents '合成报告.txt'), '只用于 Windows 原生界面回归。原生正文验收。')
+if ($CheckVersionPaging) {
+    $old = Join-Path $documents '合成报告.txt'
+    $latest = Join-Path $documents '合成报告_终稿.txt'
+    $stamp = [DateTime]::new(2025,1,1,0,0,0,[DateTimeKind]::Utc)
+    [IO.File]::SetLastWriteTimeUtc($old, $stamp)
+    foreach ($n in 1..200) {
+        $filler = Join-Path $documents ("合成报告-档案{0:d3}.pdf" -f $n)
+        [IO.File]::WriteAllText($filler, '合成样本')
+        [IO.File]::SetLastWriteTimeUtc($filler, $stamp.AddDays($n))
+    }
+    [IO.File]::WriteAllText($latest, '终稿合成样本')
+    [IO.File]::SetLastWriteTimeUtc($latest, $stamp.AddDays(201))
+}
 if ($CheckCategoryFilters) {
     foreach ($file in @('合成报告.md','合成报告.PNG','合成报告.mp3','合成报告.mp4','合成报告.tar.gz','合成报告-无扩展')) {
         [IO.File]::WriteAllText((Join-Path $documents $file), '仅用于文件名筛选验收。')
@@ -294,6 +308,20 @@ try {
             }
             $categoryFilters[$case.Label] = $true
         }
+    }
+    $versionPaging = $null
+    if ($CheckVersionPaging) {
+        $sort = Wait-Fixture { Find-AccessibleItem $main.Window '修改时间' } '版本组全局排序入口'
+        $sort.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+        $null = Wait-Fixture { Find-AccessibleItem $main.Window '第 1–200 组' } '首屏按版本组分页'
+        $next = Wait-Fixture { Find-AccessibleItem $main.Window '下一页' } '版本组翻页按钮'
+        $next.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+        $null = Wait-Fixture { Find-AccessibleItem $main.Window '第 201–201 组' } '次页只有最后一个版本组'
+        $null = Wait-Fixture { Find-AccessibleItem $main.Window "合成报告_终稿.txt，$latest" } '次页显示最新版本'
+        $version = Wait-Fixture { Find-AccessibleItem $main.Window '+1 个版本' } '显示一个旧版本'
+        $version.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+        $null = Wait-Fixture { Find-AccessibleItem $main.Window "合成报告.txt，$old" } '展开找回旧版文件'
+        $versionPaging = $true
     }
     $folderRefresh = $null
     if ($CheckFolderRefresh) {
@@ -417,7 +445,7 @@ try {
         $cjkFont = $true
     }
     $wizard = if ($CheckWizard) { Test-Wizard $fixture } else { $null }
-    [pscustomobject]@{ result = '通过'; fixture = $fixture; hidden_private_bytes = $privateBytes; native_window = $true; single_instance = $true; tray_registered = $true; minimize_to_tray = $true; tray_activation_dispatch = $true; hotkey_dispatch = $true; physical_ctrl = $false; hidden_watch = $true; exit_cleanup = $true; content_preview = $contentPreview; cjk_font = $cjkFont; windows_uia = $accessibility; filename_category_filters = $categoryFilters; targeted_folder_refresh = $folderRefresh; partial_scan_uia = $partialScan; diagnostics_panel_uia = $diagnosticsPanel; diagnostics_cli_export = $diagnosticsCliExport; synthetic_wizard = $wizard } | ConvertTo-Json
+    [pscustomobject]@{ result = '通过'; fixture = $fixture; hidden_private_bytes = $privateBytes; native_window = $true; single_instance = $true; tray_registered = $true; minimize_to_tray = $true; tray_activation_dispatch = $true; hotkey_dispatch = $true; physical_ctrl = $false; hidden_watch = $true; exit_cleanup = $true; content_preview = $contentPreview; cjk_font = $cjkFont; windows_uia = $accessibility; filename_category_filters = $categoryFilters; version_paging_uia = $versionPaging; targeted_folder_refresh = $folderRefresh; partial_scan_uia = $partialScan; diagnostics_panel_uia = $diagnosticsPanel; diagnostics_cli_export = $diagnosticsCliExport; synthetic_wizard = $wizard } | ConvertTo-Json
 } finally {
     if (!$hostProcess.HasExited) { $hostProcess.Kill(); $hostProcess.WaitForExit() }
     $hostProcess.Dispose()

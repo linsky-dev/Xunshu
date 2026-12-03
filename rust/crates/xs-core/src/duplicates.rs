@@ -167,6 +167,7 @@ pub fn search(
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         index_entries: index.len(),
         coverage_complete,
+        version_page: None,
     })
 }
 

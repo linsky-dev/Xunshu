@@ -360,7 +360,13 @@ impl App {
                 if self.sort != previous { self.schedule_search(true); }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.searching { ui.spinner(); ui.label(RichText::new("搜索中").small().color(MUTED)); }
-                    else if let Some(r) = &self.results { ui.label(RichText::new(format!("{}{} 项 · {:.1} ms", if r.complete { "" } else { "至少 " }, r.total, r.elapsed_ms)).small().color(MUTED)); }
+                    else if let Some(r) = &self.results {
+                        let quantity = r.version_page.as_ref().map_or_else(
+                            || format!("{} 项", r.total),
+                            |page| format!("{} 组 · {} 个匹配项", r.total, page.matched_items),
+                        );
+                        ui.label(RichText::new(format!("{}{} · {:.1} ms", if r.complete { "" } else { "至少 " }, quantity, r.elapsed_ms)).small().color(MUTED));
+                    }
                 });
             });
             if self.show_help {
@@ -564,23 +570,39 @@ impl App {
         let total = response.total;
         let complete = response.complete;
         let coverage_complete = response.coverage_complete;
-        let count = response.results.len();
+        let version_page = response.version_page.as_ref();
+        let grouped = version_page.is_some();
+        let count = version_page.map_or(response.results.len(), |page| page.groups.len());
         let items = &response.results;
-        if ui
-            .checkbox(&mut self.fold_versions, "折叠相似版本")
-            .changed()
+        let can_fold = !matches!(
+            xs_core::duplicates::Mode::from_query(&self.query),
+            Ok(Some(_))
+        );
+        if can_fold
+            && ui
+                .checkbox(&mut self.fold_versions, "折叠相似版本")
+                .changed()
         {
             self.expanded_versions.clear();
+            self.schedule_search(true);
+            return;
         }
         let mut visible = Vec::with_capacity(items.len());
-        if self.fold_versions {
-            for group in xs_core::versions::group_page(items) {
+        if self.fold_versions && can_fold {
+            let local_groups;
+            let groups = if let Some(page) = version_page {
+                &page.groups
+            } else {
+                local_groups = xs_core::versions::group_page(items);
+                &local_groups
+            };
+            for group in groups {
                 let representative = group.representative;
                 let row_id = items[representative].id;
                 let expanded = self.expanded_versions.contains(&row_id);
                 visible.push((representative, group.older.len(), expanded));
                 if expanded {
-                    visible.extend(group.older.into_iter().map(|row| (row, 0, false)));
+                    visible.extend(group.older.iter().map(|&row| (row, 0, false)));
                 }
             }
         } else {
@@ -849,9 +871,14 @@ impl App {
                 self.run_search(ctx);
             }
             ui.label(
-                RichText::new(format!("第 {}–{} 项", self.offset + 1, self.offset + count))
-                    .small()
-                    .color(MUTED),
+                RichText::new(format!(
+                    "第 {}–{} {}",
+                    self.offset + 1,
+                    self.offset + count,
+                    if grouped { "组" } else { "项" }
+                ))
+                .small()
+                .color(MUTED),
             );
             if ui
                 .add_enabled(
@@ -877,6 +904,18 @@ impl App {
                 self.run_search(ctx);
             }
         });
+        if self.fold_versions
+            && can_fold
+            && !grouped
+            && !self.searching
+            && total > xs_core::versions::MAX_GROUPED_MATCHES
+        {
+            ui.label(
+                RichText::new("匹配项较多，当前按页折叠。缩小搜索范围后可跨页归组。")
+                    .small()
+                    .color(MUTED),
+            );
+        }
         if !complete || !coverage_complete {
             let status = if !coverage_complete {
                 "索引尚未覆盖全部收录范围。"

@@ -878,6 +878,8 @@ pub struct SearchResponse {
     pub index_entries: usize,
     #[serde(default = "complete_coverage")]
     pub coverage_complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_page: Option<crate::versions::VersionPage>,
 }
 fn complete_coverage() -> bool {
     true
@@ -1785,6 +1787,7 @@ impl Index {
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
             index_entries: self.len(),
             coverage_complete: self.coverage_complete(),
+            version_page: None,
         }
     }
     pub fn search(
@@ -2268,6 +2271,7 @@ impl Index {
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
             index_entries: self.len(),
             coverage_complete: self.coverage_complete(),
+            version_page: None,
         })
     }
 }

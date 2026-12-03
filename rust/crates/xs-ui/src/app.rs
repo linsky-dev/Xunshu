@@ -1589,6 +1589,7 @@ impl App {
             .filter
             .query(&filename_query(&self.query, self.smart_mode));
         let sort = (self.view == View::Main).then_some(self.sort).flatten();
+        let fold_versions = self.view == View::Main && self.fold_versions;
         let options = SearchOptions {
             limit: if self.view == View::Quick {
                 QUICK_PAGE_SIZE
@@ -1668,12 +1669,23 @@ impl App {
                         }
                     }
                 }
-                let response = match sort {
-                    Some(sort) => index.search_sorted(&query, &options, Some(&cancel), sort)?,
-                    None if !boosts.is_empty() => {
-                        index.search_personalized(&query, &options, Some(&cancel), &boosts)?
+                let response = if fold_versions {
+                    xs_core::versions::search(
+                        &index,
+                        &query,
+                        &options,
+                        Some(&cancel),
+                        sort,
+                        &boosts,
+                    )?
+                } else {
+                    match sort {
+                        Some(sort) => index.search_sorted(&query, &options, Some(&cancel), sort)?,
+                        None if !boosts.is_empty() => {
+                            index.search_personalized(&query, &options, Some(&cancel), &boosts)?
+                        }
+                        None => index.search(&query, &options, Some(&cancel))?,
                     }
-                    None => index.search(&query, &options, Some(&cancel))?,
                 };
                 ensure!(
                     operations::load_settings(&dir)?.scope_token()? == current_token,
@@ -1868,6 +1880,17 @@ impl App {
                                     hit.path == key.path && hit.source == key.source
                                 })
                             });
+                            if let Some(group) = self.selected.and_then(|row| {
+                                response
+                                    .version_page
+                                    .as_ref()?
+                                    .groups
+                                    .iter()
+                                    .find(|group| group.older.contains(&row))
+                            }) {
+                                self.expanded_versions
+                                    .insert(response.results[group.representative].id);
+                            }
                             // Frecency 已由索引内核在全局 Top-K 前计算，无须分页后二次重排。
                             self.results = Some(response);
                         }
