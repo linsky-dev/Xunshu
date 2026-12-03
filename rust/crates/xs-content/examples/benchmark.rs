@@ -80,7 +80,48 @@ fn reaped_child_cpu_seconds() -> Option<f64> {
     None
 }
 
-fn run(parent: &Path, cli: &Path, documents: usize) -> Result<Value> {
+fn cold_comparison(cli: &Path, baseline: &Path, data: &Path) -> Result<Value> {
+    let sample = |exe: &Path| -> Result<f64> {
+        let mut worker = Resident::start(exe, data)?;
+        worker.request(&json!({"id": 1, "method": "status"}))?;
+        let start = Instant::now();
+        let response = worker.request(&json!({
+            "id": 2, "method": "search", "query": "唯一测试标识", "options": {"limit": 40, "offset": 0}
+        }))?;
+        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+        ensure!(
+            response["indexed_total"] == 1 && response["omitted_stale"] == 0,
+            "冷查询命中错误"
+        );
+        worker.request(&json!({"id": 3, "method": "shutdown"}))?;
+        Ok(elapsed)
+    };
+    // 同一台机器、同一份索引中交替运行，每次使用全新的正文查询进程。
+    let mut old = Vec::new();
+    let mut new = Vec::new();
+    for iteration in 0..20 {
+        if iteration % 2 == 0 {
+            old.push(sample(baseline)?);
+            new.push(sample(cli)?);
+        } else {
+            new.push(sample(cli)?);
+            old.push(sample(baseline)?);
+        }
+    }
+    let summary = |mut samples: Vec<f64>| {
+        samples.sort_unstable_by(f64::total_cmp);
+        json!({
+            "samples": samples.len(),
+            "p50_ms": (samples[9] + samples[10]) / 2.0,
+            "p95_ms": samples[18],
+            "max_ms": samples[19],
+            "passes_80ms_p95": samples[18] < 80.0,
+        })
+    };
+    Ok(json!({"baseline": summary(old), "candidate": summary(new)}))
+}
+
+fn run(parent: &Path, cli: &Path, documents: usize, baseline: Option<&Path>) -> Result<Value> {
     ensure!(
         (4..=100_000).contains(&documents) && documents.is_multiple_of(4),
         "文档数须为 4–100000 的 4 的倍数"
@@ -170,6 +211,9 @@ fn run(parent: &Path, cli: &Path, documents: usize) -> Result<Value> {
         }));
     }
     let _ = ipc.request(&json!({"id": id, "method": "shutdown"}))?;
+    let comparison = baseline
+        .map(|baseline| cold_comparison(cli, baseline, &data))
+        .transpose()?;
     let storage_bytes = || -> Result<u64> {
         let mut total = 0;
         for name in ["content.idx", "content.base-a.idx", "content.base-b.idx"] {
@@ -248,6 +292,7 @@ fn run(parent: &Path, cli: &Path, documents: usize) -> Result<Value> {
         "foreground_rebuild_one_core_cpu_percent": cpu.map(|seconds| 100_000.0 * seconds / rebuild_ms),
         "first_ipc_search_ms": first_ms,
         "first_load_os_page_cache_flushed": false,
+        "fresh_process_comparison": comparison,
         "warm_ipc": results,
     }))
 }
@@ -256,7 +301,7 @@ fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let parent = PathBuf::from(
         args.next()
-            .context("用法：benchmark <合成样本父目录> <xunshu 程序> [文档数]")?,
+            .context("用法：benchmark <合成样本父目录> <xunshu 程序> [文档数] [对照版 xunshu]")?,
     );
     let cli = PathBuf::from(args.next().context("需要 xunshu 程序绝对路径")?);
     let count = args
@@ -264,10 +309,14 @@ fn main() -> Result<()> {
         .map(|value| value.to_string_lossy().parse())
         .transpose()?
         .unwrap_or(100_000);
+    let baseline = args.next().map(PathBuf::from);
+    if let Some(path) = &baseline {
+        xs_platform::validate_local_path(path, false)?;
+    }
     ensure!(args.next().is_none(), "基准参数过多");
     println!(
         "{}",
-        serde_json::to_string_pretty(&run(&parent, &cli, count)?)?
+        serde_json::to_string_pretty(&run(&parent, &cli, count, baseline.as_deref())?)?
     );
     Ok(())
 }

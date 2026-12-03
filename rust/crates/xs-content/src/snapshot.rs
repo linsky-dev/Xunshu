@@ -183,15 +183,36 @@ impl OpenSnapshot {
         })
     }
 
-    /// Reconstruct using a single output allocation, hashing all base bytes
-    /// (including a truncated tail), then validating the full reconstructed DB.
+    /// 使用单个输出缓冲区重建快照，同时核验基准及最终内容的摘要和文件身份。
     pub fn read_into(&mut self, output: &mut [u8], cancel: &AtomicBool) -> Result<()> {
         ensure!(output.len() == self.head.size, "正文读取缓冲区长度错误");
-        if let Some(overlay) = self.head.overlay {
+        let digest = match self.head.overlay {
+            Some(overlay) => self.read_overlay(output, overlay, cancel)?,
+            None => read_digest(&mut self.file, output, cancel)?,
+        };
+        ensure!(
+            digest == self.head.digest
+                && FileRevision::from_file(&self.file)? == self.stamp.publication,
+            "正文库已损坏或读取期间已更改，请重建或重试"
+        );
+        Ok(())
+    }
+
+    fn read_overlay(
+        &mut self,
+        output: &mut [u8],
+        overlay: Overlay,
+        cancel: &AtomicBool,
+    ) -> Result<[u8; 32]> {
+        let base = self.base_file.as_mut().context("正文基准句柄缺失")?;
+        let unchanged = overlay.blocks == 0 && output.len() == overlay.base.size;
+        let base_digest = if unchanged {
+            // 零块且长度相同，基准和最终字节相同。同一个摘要仍分别核对两份记录。
+            read_digest(base, output, cancel)?
+        } else {
             if output.len() > overlay.base.size {
                 output[overlay.base.size..].fill(0);
             }
-            let base = self.base_file.as_mut().context("正文基准句柄缺失")?;
             let mut digest = Sha256::new();
             let mut chunk = vec![0; BLOCK];
             for start in (0..overlay.base.size).step_by(BLOCK) {
@@ -204,49 +225,53 @@ impl OpenSnapshot {
                     output[start..start + copy].copy_from_slice(&chunk[..copy]);
                 }
             }
+            digest.finalize().into()
+        };
+        ensure!(
+            base_digest == overlay.base.digest
+                && Some((overlay.base.slot, FileRevision::from_file(base)?)) == self.stamp.base,
+            "正文基准已损坏或读取期间已更改"
+        );
+        let mut last = None;
+        for _ in 0..overlay.blocks {
+            ensure!(!cancel.load(Ordering::Acquire), "正文库读取已取消");
+            let mut raw = [0; 4];
+            self.file.read_exact(&mut raw)?;
+            let index = u32::from_le_bytes(raw) as usize;
             ensure!(
-                digest.finalize()[..] == overlay.base.digest
-                    && Some((overlay.base.slot, FileRevision::from_file(base)?)) == self.stamp.base,
-                "正文基准已损坏或读取期间已更改"
+                index < output.len().div_ceil(BLOCK)
+                    && last.is_none_or(|previous| index > previous),
+                "正文增量块顺序或范围无效"
             );
-            let mut last = None;
-            for _ in 0..overlay.blocks {
-                ensure!(!cancel.load(Ordering::Acquire), "正文库读取已取消");
-                let mut raw = [0; 4];
-                self.file.read_exact(&mut raw)?;
-                let index = u32::from_le_bytes(raw) as usize;
-                ensure!(
-                    index < output.len().div_ceil(BLOCK)
-                        && last.is_none_or(|previous| index > previous),
-                    "正文增量块顺序或范围无效"
-                );
-                let start = index * BLOCK;
-                let end = (start + BLOCK).min(output.len());
-                self.file.read_exact(&mut output[start..end])?;
-                last = Some(index);
-            }
-            ensure!(
-                self.file.stream_position()? == self.file.metadata()?.len(),
-                "正文增量存在多余字节"
-            );
-        } else {
-            for chunk in output.chunks_mut(1024 * 1024) {
-                ensure!(!cancel.load(Ordering::Acquire), "正文库读取已取消");
-                self.file.read_exact(chunk)?;
-            }
+            let start = index * BLOCK;
+            let end = (start + BLOCK).min(output.len());
+            self.file.read_exact(&mut output[start..end])?;
+            last = Some(index);
+        }
+        ensure!(
+            self.file.stream_position()? == self.file.metadata()?.len(),
+            "正文增量存在多余字节"
+        );
+        if unchanged {
+            return Ok(base_digest);
         }
         let mut digest = Sha256::new();
         for chunk in output.chunks(1024 * 1024) {
             ensure!(!cancel.load(Ordering::Acquire), "正文库读取已取消");
             digest.update(chunk);
         }
-        ensure!(
-            digest.finalize()[..] == self.head.digest
-                && FileRevision::from_file(&self.file)? == self.stamp.publication,
-            "正文库已损坏或读取期间已更改，请重建或重试"
-        );
-        Ok(())
+        Ok(digest.finalize().into())
     }
+}
+
+fn read_digest(file: &mut File, output: &mut [u8], cancel: &AtomicBool) -> Result<[u8; 32]> {
+    let mut digest = Sha256::new();
+    for chunk in output.chunks_mut(1024 * 1024) {
+        ensure!(!cancel.load(Ordering::Acquire), "正文库读取已取消");
+        file.read_exact(chunk)?;
+        digest.update(chunk);
+    }
+    Ok(digest.finalize().into())
 }
 
 #[derive(Debug)]
@@ -435,6 +460,39 @@ mod tests {
         let mut output = vec![0xff; snapshot.head.size];
         snapshot.read_into(&mut output, &AtomicBool::new(false))?;
         Ok(output)
+    }
+
+    #[test]
+    fn unchanged_base_checks_both_snapshot_digests() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(super::super::CONTENT_DB);
+        let cancel = AtomicBool::new(false);
+        let expected = vec![87; 1024 * 1024 + 13];
+        publish(&path, &expected, 1, true, &cancel, || Ok(()))?;
+        let initial = OpenSnapshot::open(&path)?;
+        let overlay = initial.head.overlay.context("缺少零块增量描述")?;
+        assert_eq!(overlay.blocks, 0);
+        assert_eq!(read(&path)?, expected);
+        let mut snapshot = OpenSnapshot::open(&path)?;
+        cancel.store(true, Ordering::Release);
+        assert!(snapshot
+            .read_into(&mut vec![0; expected.len()], &cancel)
+            .is_err());
+        drop((initial, snapshot));
+
+        let pointer = fs::read(&path)?;
+        let mut invalid = pointer.clone();
+        invalid[24] ^= 1;
+        fs::write(&path, invalid)?;
+        assert!(read(&path).is_err());
+        fs::write(&path, pointer)?;
+
+        let base = base_path(&path, overlay.base.slot);
+        let mut bytes = fs::read(&base)?;
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(base, bytes)?;
+        assert!(read(&path).is_err());
+        Ok(())
     }
 
     #[test]
