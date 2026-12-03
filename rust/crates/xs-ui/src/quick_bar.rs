@@ -3,6 +3,15 @@
 use super::*;
 
 impl App {
+    fn dismiss_quick(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        if self.desktop_commands.is_some() {
+            self.emit_desktop(&RendererMessage::RequestQuickPark);
+            return;
+        }
+        self.request_close(ctx);
+    }
+
     pub(super) fn quick_panel(
         &mut self,
         ctx: &egui::Context,
@@ -28,7 +37,7 @@ impl App {
             self.navigate(false);
         }
         if escape {
-            self.request_close(ctx);
+            self.dismiss_quick(ctx);
         }
         let mut open = false;
         let mut show_main = false;
@@ -128,7 +137,7 @@ impl App {
                     ui.label(RichText::new("寻枢快捷搜索").strong().size(15.0).color(INK));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("隐藏").clicked() {
-                            self.request_close(ctx);
+                            self.dismiss_quick(ctx);
                         }
                     });
                 });

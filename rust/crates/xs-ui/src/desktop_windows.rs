@@ -465,6 +465,7 @@ struct Renderer {
     hidden_window: Option<HWND>,
     reported_failure: bool,
     close_deadline: Option<Instant>,
+    park_deadline: Option<Instant>,
 }
 
 impl Renderer {
@@ -529,13 +530,41 @@ impl Renderer {
             hidden_window: None,
             reported_failure: false,
             close_deadline: None,
+            park_deadline: None,
         })
     }
 
     fn hide(&mut self) {
         if self.close_deadline.is_none() {
+            self.park_deadline = None;
             let _ = self.commands.try_send(HostMessage::Hide);
             self.close_deadline = Some(Instant::now() + Duration::from_secs(3));
+        }
+    }
+
+    fn park_quick(&mut self) -> bool {
+        if self.view != View::Quick || self.close_deadline.is_some() || self.park_deadline.is_some()
+        {
+            return false;
+        }
+        if self.commands.try_send(HostMessage::ParkQuick).is_ok() {
+            self.park_deadline = Some(Instant::now() + Duration::from_secs(12));
+        } else {
+            self.hide();
+        }
+        true
+    }
+
+    fn restore_window(&mut self) {
+        let Some(window) = self.hidden_window.take() else {
+            return;
+        };
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(window, &mut pid);
+            if pid == self.child.id() {
+                ShowWindowAsync(window, SW_SHOW);
+            }
         }
     }
 }
@@ -637,16 +666,9 @@ impl Host {
                     .is_ok()
                 {
                     renderer.view = view;
-                    if let Some(window) = renderer.hidden_window.take() {
-                        let mut pid = 0;
-                        unsafe {
-                            GetWindowThreadProcessId(window, &mut pid);
-                            if pid == renderer.child.id() {
-                                // 被隐藏的窗口可能不处理重绘，先由宿主显式唤醒。
-                                ShowWindowAsync(window, SW_SHOW);
-                            }
-                        }
-                    }
+                    renderer.park_deadline = None;
+                    // 系统可能暂停隐藏窗口重绘，由宿主显式恢复。
+                    renderer.restore_window();
                 } else {
                     self.pending_view = Some(view);
                     renderer.hide();
@@ -675,7 +697,7 @@ impl Host {
         let mut ready = false;
         let mut start_scan = None;
         let mut cancel_scan = false;
-        for update in renderer.updates.try_iter() {
+        while let Ok(update) = renderer.updates.try_recv() {
             match update {
                 RendererMessage::Ready => ready = true,
                 RendererMessage::Failure(message) => {
@@ -689,6 +711,16 @@ impl Host {
                     self.queries[view.index()] = query;
                 }
                 RendererMessage::Hidden(window) => renderer.hidden_window = Some(window as HWND),
+                RendererMessage::RequestQuickPark => {
+                    renderer.park_quick();
+                }
+                RendererMessage::QuickParked(window) => {
+                    renderer.hidden_window = Some(window as HWND);
+                    // 连按热键时 Show 可能先于 Parked 回执到达。
+                    if renderer.park_deadline.is_none() && renderer.close_deadline.is_none() {
+                        renderer.restore_window();
+                    }
+                }
                 RendererMessage::Closing => {
                     renderer
                         .close_deadline
@@ -697,6 +729,12 @@ impl Host {
                 RendererMessage::StartScan { root } => start_scan = Some(root),
                 RendererMessage::CancelScan => cancel_scan = true,
             }
+        }
+        if renderer
+            .park_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            renderer.hide();
         }
         let exit = renderer
             .child
@@ -868,11 +906,8 @@ impl Host {
     }
 
     fn toggle(&mut self) -> Result<()> {
-        if let Some(renderer) = &mut self.renderer {
-            if renderer.view == View::Quick && renderer.close_deadline.is_none() {
-                renderer.hide();
-                return Ok(());
-            }
+        if self.renderer.as_mut().is_some_and(Renderer::park_quick) {
+            return Ok(());
         }
         self.show(View::Quick, None)
     }

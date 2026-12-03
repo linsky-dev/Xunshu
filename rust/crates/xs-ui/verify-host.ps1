@@ -11,6 +11,7 @@ param(
     [switch]$CheckFolderRefresh,
     [switch]$CheckPartialScan,
     [switch]$CheckVersionPaging,
+    [switch]$MeasureWake,
     [string]$FixtureRoot = ''
 )
 
@@ -23,15 +24,17 @@ $cliPath = (Resolve-Path -LiteralPath $Cli).Path
 if ([IO.Path]::GetDirectoryName($uiPath) -ne [IO.Path]::GetDirectoryName($cliPath)) {
     throw 'xs-ui.exe 和 xunshu.exe 必须位于同一构建目录。'
 }
-if ($CheckAccessibility -or $CheckDiagnostics -or $CheckWizard -or $CheckCategoryFilters -or $CheckFolderRefresh -or $CheckPartialScan -or $CheckVersionPaging) {
+if ($CheckAccessibility -or $CheckDiagnostics -or $CheckWizard -or $CheckCategoryFilters -or $CheckFolderRefresh -or $CheckPartialScan -or $CheckVersionPaging -or $MeasureWake) {
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 }
 
 if (!('XunshuNativeFixture' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 public static class XunshuNativeFixture {
     [StructLayout(LayoutKind.Sequential)]
     private struct NotifyIconIdentifier {
@@ -55,11 +58,14 @@ public static class XunshuNativeFixture {
         return Shell_NotifyIconGetRect(ref id, out _) == 0;
     }
     public static IntPtr Find(int process, string title, string className) {
+        return FindWindow(process, title, className, false);
+    }
+    private static IntPtr FindWindow(int process, string title, string className, bool visible) {
         IntPtr match = IntPtr.Zero;
         EnumWindows(delegate(IntPtr window, IntPtr data) {
             uint owner;
             GetWindowThreadProcessId(window, out owner);
-            if (owner != (uint)process) return true;
+            if ((process != 0 && owner != (uint)process) || (visible && !IsWindowVisible(window))) return true;
             var value = new StringBuilder(256);
             if (!String.IsNullOrEmpty(className)) {
                 GetClassName(window, value, value.Capacity);
@@ -74,6 +80,21 @@ public static class XunshuNativeFixture {
             return false;
         }, IntPtr.Zero);
         return match;
+    }
+    public static double MeasureQuickVisible(IntPtr host, int expectedRenderer, out IntPtr shown) {
+        const string quickTitle = "寻枢 · 快捷搜索";
+        shown = IntPtr.Zero;
+        if (FindWindow(expectedRenderer, quickTitle, null, true) != IntPtr.Zero)
+            throw new InvalidOperationException("测量前快捷窗口必须隐藏。");
+        var timer = Stopwatch.StartNew();
+        if (!PostMessage(host, 0x8002, IntPtr.Zero, IntPtr.Zero))
+            throw new InvalidOperationException("无法分派快搜热键消息。");
+        while (timer.Elapsed.TotalSeconds < 8) {
+            shown = FindWindow(expectedRenderer, quickTitle, null, true);
+            if (shown != IntPtr.Zero) return timer.Elapsed.TotalMilliseconds;
+            Thread.Sleep(1);
+        }
+        throw new TimeoutException("计时窗口内未观察到可见的快捷窗口。");
     }
 }
 '@
@@ -259,7 +280,7 @@ if ($CheckFolderRefresh -or $CheckPartialScan) {
 }
 $null = & $cliPath @init
 if ($LASTEXITCODE -ne 0) { throw '无法建立合成设置。' }
-$null = & $cliPath --data-dir $profile scan
+$seedScan = & $cliPath --data-dir $profile scan
 if ($LASTEXITCODE -ne 0) { throw '无法建立合成文件名索引。' }
 
 $hostProcess = Start-UiFixture @('--data-dir', $profile, '--quick', '--query', '合成')
@@ -311,6 +332,11 @@ try {
     }
     $versionPaging = $null
     if ($CheckVersionPaging) {
+        $initialGeneration = ($seedScan | ConvertFrom-Json).generation
+        $null = Wait-Fixture {
+            $snapshot = & $cliPath --data-dir $profile search '合成报告' | ConvertFrom-Json
+            $LASTEXITCODE -eq 0 -and $snapshot.generation -gt $initialGeneration
+        } '等待后台监听发布首轮校准，避免翻页时切换代次'
         $sort = Wait-Fixture { Find-AccessibleItem $main.Window '修改时间' } '版本组全局排序入口'
         $sort.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
         $null = Wait-Fixture { Find-AccessibleItem $main.Window '第 1–200 组' } '首屏按版本组分页'
@@ -398,7 +424,7 @@ try {
     if (![XunshuNativeFixture]::PostMessage($hostWindow, 0x8002, [IntPtr]::Zero, [IntPtr]::Zero)) { throw '无法发送快捷框切换消息。' }
     $quick = Wait-Fixture { Find-Renderer $hostProcess.Id '寻枢 · 快捷搜索' } '热键分派切回快捷框'
     if (![XunshuNativeFixture]::PostMessage($hostWindow, 0x8002, [IntPtr]::Zero, [IntPtr]::Zero)) { throw '无法发送快捷框隐藏消息。' }
-    $null = Wait-Fixture { !(Get-Process -Id $quick.Id -ErrorAction SilentlyContinue) } '隐藏后渲染进程退出'
+    $null = Wait-Fixture { ![XunshuNativeFixture]::IsWindowVisible($quick.Window) } '热键隐藏快捷框'
     $watch = Wait-Fixture {
         Get-CimInstance Win32_Process -Filter "ParentProcessId=$($hostProcess.Id)" |
             Where-Object { $_.ExecutablePath -eq $cliPath -and $_.CommandLine -like '* watch' } |
@@ -410,9 +436,53 @@ try {
         $LASTEXITCODE -eq 0 -and $result.total -eq 1
     } '隐藏期间新建文件已发布'
     $privateBytes = (Get-Process -Id $hostProcess.Id, $watch.ProcessId | Measure-Object -Sum PrivateMemorySize64).Sum
+    $wake = $null
+    if ($MeasureWake) {
+        $warm = @()
+        foreach ($sample in 1..5) {
+            $shown = [IntPtr]::Zero
+            $warm += [XunshuNativeFixture]::MeasureQuickVisible($hostWindow, $quick.Id, [ref]$shown)
+            if ($quick.Window -ne $shown) { throw '热唤醒应恢复同一个原生窗口。' }
+            if ($sample -eq 1) {
+                $null = Wait-Fixture {
+                    $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
+                    $focused -and $focused.Current.ProcessId -eq $quick.Id -and
+                        $focused.Current.ControlType -eq [System.Windows.Automation.ControlType]::Edit
+                } '快捷搜索输入框恢复键盘焦点'
+                $hide = Wait-Fixture { Find-AccessibleItem $quick.Window '隐藏' } '快捷搜索隐藏按钮'
+                $hide.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+            } elseif (![XunshuNativeFixture]::PostMessage($hostWindow, 0x8002, [IntPtr]::Zero, [IntPtr]::Zero)) {
+                throw '无法隐藏计时窗口。'
+            }
+            $null = Wait-Fixture { ![XunshuNativeFixture]::IsWindowVisible($quick.Window) } '热唤醒后再次隐藏快捷框'
+        }
+        $parkedProcesses = Get-Process -Id $hostProcess.Id, $watch.ProcessId, $quick.Id
+        $parkedBytes = ($parkedProcesses | Measure-Object -Sum PrivateMemorySize64).Sum
+        $parkedWorkingSet = ($parkedProcesses | Measure-Object -Sum WorkingSet64).Sum
+        $null = Wait-Fixture {
+            !(Get-Process -Id $quick.Id -ErrorAction SilentlyContinue)
+        } '保温到期后回收渲染进程'
+        $sortedWarm = @($warm | Sort-Object)
+        $shown = [IntPtr]::Zero
+        $cold = [XunshuNativeFixture]::MeasureQuickVisible($hostWindow, 0, [ref]$shown)
+        $afterExpiry = Wait-Fixture { Find-Renderer $hostProcess.Id '寻枢 · 快捷搜索' } '回收后重新创建快捷窗口'
+        if ($afterExpiry.Window -ne $shown -or $afterExpiry.Id -eq $quick.Id) {
+            throw '回收后应由测试宿主创建新窗口。'
+        }
+        $wake = [ordered]@{
+            measurement = 'host_dispatch_to_visible_window'
+            cold_after_expiry_ms = $cold
+            parked_wake_ms = $warm
+            parked_wake_median_ms = $sortedWarm[2]
+            parked_private_bytes = $parkedBytes
+            parked_working_set_bytes = $parkedWorkingSet
+            editor_focus_observed = $true
+            hide_button_reused_window = $true
+        }
+    }
     Invoke-Activation @('--data-dir', $profile, '--quick')
     $reopened = Wait-Fixture { Find-Renderer $hostProcess.Id '寻枢 · 快捷搜索' } '关闭后重新唤起'
-    if ($reopened.Id -eq $quick.Id) { throw '重新唤起没有创建独立渲染进程。' }
+    $null = Wait-Fixture { [XunshuNativeFixture]::IsWindowVisible($reopened.Window) } '重新唤起显示原生窗口'
     Invoke-Activation @('--data-dir', $profile)
     $minimized = Wait-Fixture { Find-Renderer $hostProcess.Id '寻枢 · 本地文件搜索' } '最小化测试主窗口'
     $mainWindow = [XunshuNativeFixture]::Find($minimized.Id, '寻枢 · 本地文件搜索', $null)
@@ -445,7 +515,7 @@ try {
         $cjkFont = $true
     }
     $wizard = if ($CheckWizard) { Test-Wizard $fixture } else { $null }
-    [pscustomobject]@{ result = '通过'; fixture = $fixture; hidden_private_bytes = $privateBytes; native_window = $true; single_instance = $true; tray_registered = $true; minimize_to_tray = $true; tray_activation_dispatch = $true; hotkey_dispatch = $true; physical_ctrl = $false; hidden_watch = $true; exit_cleanup = $true; content_preview = $contentPreview; cjk_font = $cjkFont; windows_uia = $accessibility; filename_category_filters = $categoryFilters; version_paging_uia = $versionPaging; targeted_folder_refresh = $folderRefresh; partial_scan_uia = $partialScan; diagnostics_panel_uia = $diagnosticsPanel; diagnostics_cli_export = $diagnosticsCliExport; synthetic_wizard = $wizard } | ConvertTo-Json
+    [pscustomobject]@{ result = '通过'; fixture = $fixture; hidden_private_bytes = $privateBytes; native_window = $true; single_instance = $true; tray_registered = $true; minimize_to_tray = $true; tray_activation_dispatch = $true; hotkey_dispatch = $true; physical_ctrl = $false; hidden_watch = $true; exit_cleanup = $true; wake_latency = $wake; content_preview = $contentPreview; cjk_font = $cjkFont; windows_uia = $accessibility; filename_category_filters = $categoryFilters; version_paging_uia = $versionPaging; targeted_folder_refresh = $folderRefresh; partial_scan_uia = $partialScan; diagnostics_panel_uia = $diagnosticsPanel; diagnostics_cli_export = $diagnosticsCliExport; synthetic_wizard = $wizard } | ConvertTo-Json
 } finally {
     if (!$hostProcess.HasExited) { $hostProcess.Kill(); $hostProcess.WaitForExit() }
     $hostProcess.Dispose()

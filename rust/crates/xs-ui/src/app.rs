@@ -685,6 +685,8 @@ struct App {
     close_notified: bool,
     #[cfg(windows)]
     tray_hidden: bool,
+    #[cfg(windows)]
+    parked_quick: bool,
     #[cfg(target_os = "linux")]
     linux_tray: Option<desktop_linux::Tray>,
     #[cfg(target_os = "linux")]
@@ -1128,6 +1130,8 @@ impl App {
             close_notified: false,
             #[cfg(windows)]
             tray_hidden: false,
+            #[cfg(windows)]
+            parked_quick: false,
             #[cfg(target_os = "linux")]
             linux_tray: None,
             #[cfg(target_os = "linux")]
@@ -1225,6 +1229,10 @@ impl App {
             if std::mem::take(&mut self.tray_hidden) {
                 ctx.send_viewport_cmd(Cmd::Visible(true));
             }
+            if std::mem::take(&mut self.parked_quick) && self.search_due.is_none() {
+                // 先恢复已有文件命中和输入焦点，随后才启动正文查询。
+                self.search_due = Some(Instant::now() + Duration::from_millis(35));
+            }
             self.focus_native_until = self
                 .desktop_commands
                 .is_some()
@@ -1247,6 +1255,12 @@ impl App {
                     #[cfg(not(windows))]
                     let _ = hwnd;
                 }
+                Ok(HostMessage::ParkQuick) => {
+                    #[cfg(windows)]
+                    self.park_quick(ctx);
+                    #[cfg(not(windows))]
+                    self.request_close(ctx);
+                }
                 Ok(HostMessage::Hide) => self.request_close(ctx),
                 Ok(HostMessage::ScanStarted) => self.mark_scan(),
                 Ok(HostMessage::ScanProgress(progress)) => {
@@ -1267,6 +1281,28 @@ impl App {
                     return;
                 }
             }
+        }
+    }
+
+    #[cfg(windows)]
+    fn park_quick(&mut self, ctx: &egui::Context) {
+        if let Some(window) = self.native_window.filter(|_| {
+            self.view == View::Quick
+                && !self.saving
+                && self.wizard.is_none()
+                && !self.content.building()
+                && self.scan_cancel.is_none()
+        }) {
+            self.parked_quick = true;
+            self.tray_hidden = true;
+            self.focus_native_until = None;
+            self.cancel_query();
+            self.search_due = None;
+            desktop::windows::hide_renderer_window(window);
+            self.content.release();
+            self.emit_desktop(&RendererMessage::QuickParked(window as usize));
+        } else {
+            self.request_close(ctx);
         }
     }
 
@@ -2594,6 +2630,11 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.desktop_messages(ctx);
+        #[cfg(windows)]
+        if self.parked_quick {
+            return;
+        }
         self.messages(ctx);
         if self
             .search_deadline
@@ -2617,7 +2658,6 @@ impl eframe::App for App {
         {
             self.run_search(ctx);
         }
-        self.desktop_messages(ctx);
         self.content.update(&self.data_dir, ctx);
         if !ime_active
             && self.wizard.is_none()
