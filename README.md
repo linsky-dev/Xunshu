@@ -8,11 +8,11 @@
 
 | 平台 | 下载 |
 | --- | --- |
-| Windows x64 | [安装包](https://github.com/linsky-dev/Xunshu/releases/download/alpha8-onboarding-0.18.0-alpha.10/Xunshu-Windows-x64-Setup-Test.exe) |
-| 统信 UOS amd64（Intel／AMD 64 位） | [DEB 安装包](https://github.com/linsky-dev/Xunshu/releases/download/alpha8-onboarding-0.18.0-alpha.10/Xunshu-UOS-amd64-Test.deb) |
-| 统信 UOS ARM64（aarch64） | [DEB 安装包](https://github.com/linsky-dev/Xunshu/releases/download/alpha8-onboarding-0.18.0-alpha.10/Xunshu-UOS-arm64-Test.deb) |
+| Windows x64 | [安装包](https://github.com/linsky-dev/Xunshu/releases/download/v0.18.0-alpha.11/Xunshu-Windows-x64-Setup-Test.exe) |
+| 统信 UOS amd64（Intel／AMD 64 位） | [DEB 安装包](https://github.com/linsky-dev/Xunshu/releases/download/v0.18.0-alpha.11/Xunshu-UOS-amd64-Test.deb) |
+| 统信 UOS ARM64（aarch64） | [DEB 安装包](https://github.com/linsky-dev/Xunshu/releases/download/v0.18.0-alpha.11/Xunshu-UOS-arm64-Test.deb) |
 
-以上均为 Alpha8 测试候选。[发布说明](https://github.com/linsky-dev/Xunshu/releases/tag/alpha8-onboarding-0.18.0-alpha.10) · [SHA-256 校验文件](https://github.com/linsky-dev/Xunshu/releases/download/alpha8-onboarding-0.18.0-alpha.10/SHA256SUMS) · [平台验收](rust/VALIDATION.md)
+当前版本为 0.18.0-alpha.11 公开预发行测试版。[发布说明](https://github.com/linsky-dev/Xunshu/releases/tag/v0.18.0-alpha.11) · [SHA-256 校验文件](https://github.com/linsky-dev/Xunshu/releases/download/v0.18.0-alpha.11/SHA256SUMS) · [平台验收](https://github.com/linsky-dev/Xunshu/blob/v0.18.0-alpha.11/rust/VALIDATION.md)
 
 ## 第一次使用
 
