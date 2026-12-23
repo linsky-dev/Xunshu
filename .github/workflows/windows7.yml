@@ -5,19 +5,15 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: windows-2022
     timeout-minutes: 50
     env:
       TOOLCHAIN: nightly-2026-10-22
-      TARGET: x86_64-win7-windows-gnu
-      CARGO_TARGET_X86_64_WIN7_WINDOWS_GNU_RUSTFLAGS: '--cfg windows_slim_errors'
+      TARGET: x86_64-win7-windows-msvc
+      CARGO_TARGET_X86_64_WIN7_WINDOWS_MSVC_RUSTFLAGS: '--cfg windows_slim_errors -Ctarget-feature=+crt-static'
       CARGO_PROFILE_RELEASE_LTO: 'false'
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
       CARGO_BUILD_JOBS: '4'
-      CARGO_TARGET_X86_64_WIN7_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
-      CC_x86_64_win7_windows_gnu: x86_64-w64-mingw32-gcc
-      CXX_x86_64_win7_windows_gnu: x86_64-w64-mingw32-g++
-      AR_x86_64_win7_windows_gnu: x86_64-w64-mingw32-ar
     defaults:
       run:
         working-directory: rust
@@ -26,26 +22,25 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: 准备 Windows 7 交叉工具链与标准库源代码
+      - name: 准备 Windows 7 MSVC 工具链与标准库源代码
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-win32
           rustup toolchain install "$TOOLCHAIN" --profile minimal --component rust-src
           cargo +"$TOOLCHAIN" -V
       - name: 为 Win7 单独编译标准库、主程序和所有子进程
         run: |
           curl --fail --location --silent --show-error https://static.crates.io/crates/arboard/arboard-3.7.0.crate -o arboard-3.7.0.crate
           curl --fail --location --silent --show-error https://static.crates.io/crates/windows-sys/windows-sys-0.61.2.crate -o windows-sys-0.61.2.crate
-          python3 scripts/prepare-win7.py
+          python -X utf8 scripts/prepare-win7.py
           cargo +"$TOOLCHAIN" build --locked --workspace --bins --release --target "$TARGET" -Zbuild-std=std,panic_abort
+          "target/$TARGET/release/xunshu.exe" --version
           mkdir -p ../win7-bin
           for name in xs-ui xunshu xs-install xs-content-worker xs-model-worker; do
             file="target/$TARGET/release/$name.exe"
             cp "$file" ../win7-bin/
-            x86_64-w64-mingw32-objdump -p "$file" > "$RUNNER_TEMP/$name.imports"
-            if grep -Ei 'DLL Name: (combase|bcryptprimitives|api-ms-win-core-|libgcc|libwinpthread)|GetSystemTimePreciseAsFileTime|WaitOnAddress|SetThreadDescription|SetProcessInformation|PathCchStripPrefix|RoOriginateErrorW' "$RUNNER_TEMP/$name.imports"; then
+            "/c/Program Files/LLVM/bin/llvm-readobj.exe" --coff-imports "$file" > "$RUNNER_TEMP/$name.imports"
+            if grep -Ei 'Name: (combase|bcryptprimitives|api-ms-win-core-|libgcc|libwinpthread)|GetSystemTimePreciseAsFileTime|WaitOnAddress|SetThreadDescription|SetProcessInformation|PathCchStripPrefix|RoOriginateErrorW' "$RUNNER_TEMP/$name.imports"; then
               echo "::error::$name 仍引用不兼容接口"
-              grep -E -A 4 "DLL Name: (combase|api-ms-win-core-|bcryptprimitives)" "$RUNNER_TEMP/$name.imports" || true
+              grep -E -A 4 "Name: (combase|api-ms-win-core-|bcryptprimitives)" "$RUNNER_TEMP/$name.imports" || true
               exit 1
             fi
           done
