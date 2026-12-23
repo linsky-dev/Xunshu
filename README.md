@@ -7,11 +7,15 @@
 | 平台 | 安装包 | 验证范围 |
 | --- | --- | --- |
 | Windows 64 位 | [下载 EXE](https://github.com/linsky-dev/Xunshu/releases/download/v0.20.0-rc.1-r29/Xunshu-Setup-0.20.0-rc.1-R29-win64.exe) | 已复核安装载荷 |
-| 统信 UOS x86-64 | [下载 AMD64 DEB](https://github.com/linsky-dev/Xunshu/releases/download/v0.20.0-rc.1-r29/Xunshu-UOS-0.20.0-rc.1-R29-amd64.deb) | Debian 下通过原生窗口、正文与 OCR 测试，待统信实机验证 |
-| 统信 UOS ARM64 | [下载 ARM64 DEB](https://github.com/linsky-dev/Xunshu/releases/download/v0.20.0-rc.1-r29/Xunshu-UOS-0.20.0-rc.1-R29-arm64.deb) | 仅完成架构、载荷与链接检查，启动和 OCR 待真机验证 |
+| 统信 UOS x86-64 | [下载 AMD64 DEB](https://github.com/linsky-dev/Xunshu/releases/download/v0.20.0-rc.1-r29/Xunshu-UOS-0.20.0-rc.1-R29-amd64.deb) | 统信 V20 1070 虚拟机通过应用测试，系统安装受签名限制 |
+| 统信 UOS ARM64 | [下载 ARM64 DEB](https://github.com/linsky-dev/Xunshu/releases/download/v0.20.0-rc.1-r29/Xunshu-UOS-0.20.0-rc.1-R29-arm64.deb) | 原生 ARM64 Linux 已通过窗口、正文和 OCR 测试，待统信 ARM64 验证 |
 
 [发布说明与 SHA-256](https://github.com/linsky-dev/Xunshu/releases/tag/v0.20.0-rc.1-r29) · [构建方法](rust/README.md) · [验证范围](rust/VALIDATION.md) · [许可证](rust/LICENSE)
 
-在统信终端执行 `dpkg --print-architecture`，选择与输出一致的安装包。可用系统安装器打开文件。安装完成后从应用菜单启动“寻枢测试候选版”。本版沿用 `xunshu-test` 包名，安装会升级同名旧包。升级前请退出旧版并备份设置和数据。龙芯 LoongArch64 需要单独构建。
+**统信安装限制**　R29 的 DEB 尚无本次测试系统认可的数字签名。在统信 V20 专业版 1070 AMD64 虚拟机上，桌面安装器完成用户认证后明确拒绝安装。需要受信任签名的设备，请等待签名版本。SHA-256 仅用于核对文件内容。
+
+在统信终端执行 `dpkg --print-architecture`，选择与输出一致的安装包。本版沿用 `xunshu-test` 包名，安装会升级同名旧包。升级前请退出旧版并备份设置和数据。龙芯 LoongArch64 需要单独构建。
 
 应用源码位于 `rust/crates`。早期版本的工程记录仅供追溯，当前版本以本页和对应标签为准。
+
+[GitHub Actions 双架构打包与复验](https://github.com/linsky-dev/Xunshu/actions/workflows/uos.yml) 支持手动选择从源码生成 DEB，或对已发布的 R29 安装包跑同一套回归。

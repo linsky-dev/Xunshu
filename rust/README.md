@@ -29,6 +29,16 @@ python3 scripts/collect_licenses.py target/metadata.json --output target/notices
 python3 scripts/package-uos.py --arch "$arch" --bins "target/$target/release" --base "../dist/resources/Xunshu-UOS-$arch-Test.deb" --notices target/notices --out ../dist/installer
 ```
 
-目标机使用系统应用安装器打开对应 .deb。候选版安装到 /opt/xunshu-test。升级前退出所有旧进程并备份数据。需要回退时退出新版、恢复上一版包和与其匹配的数据备份。请勿让两个版本同时写入一个索引。
+R29 的系统级安装在统信 V20 专业版 1070 AMD64 上因签名被拒绝。经目标系统认可的签名版本仍需另行复验。候选包计划安装到 /opt/xunshu-test。升级前退出所有旧进程并备份数据。需要回退时退出新版、恢复上一版包和与其匹配的数据备份。请勿让两个版本同时写入一个索引。
 
 历史构建脚本及旧版验证记录不作为本次发布依据。当前状态见 [验证说明](VALIDATION.md)。
+
+
+## GitHub Actions
+
+进入 [统信 UOS 双架构打包与验收](https://github.com/linsky-dev/Xunshu/actions/workflows/uos.yml)，点击 Run workflow，分支选 main。工作流仅接受手动触发，仓库权限为 contents: read。两种模式使用独立的并发分组。
+
+- `build` 在 AMD64 和 ARM64 原生运行器编译，核验资源与 GLIBC 要求，再做应用回归。各架构通过后上传一个包含 DEB 与 SHA256SUMS 的制品，保留 7 天。工作流不会自动发布或替换 Release。
+- `release-r29` 直接从 Release 下载两个已发布的 DEB，核对固定的摘要、版本、架构及 ELF 依赖，然后测试其中的程序。该模式不生成新包。
+
+两种模式都会运行 scripts/verify-uos-office.py、crates/xs-ui/verify-xvfb.sh 和 scripts/verify-install.py。ARM64 还会验证关闭 GLX 时的 EGL 窗口启动。运行器使用 Linux，验收覆盖应用载荷与内置安装管理器。统信系统签名校验、菜单集成及系统级升级需另行验收。
