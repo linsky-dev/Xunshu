@@ -1,8 +1,14 @@
 name: 统信 UOS 双架构打包与验收
 on:
   workflow_dispatch:
-  push:
-    branches: [uos-ci, uos-ci-native]
+    inputs:
+      source:
+        description: 选择从源码打包或直接复验已发布的 R29
+        type: choice
+        default: build
+        options:
+          - build
+          - release-r29
 permissions:
   contents: read
 concurrency:
@@ -32,7 +38,24 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: 下载并验证公开的 R29 安装包
+        if: inputs.source == 'release-r29'
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$CPU"
+          case "$ARCH" in
+            amd64) expected=f51ee51ee48b994daf15f3b9dbcde20c3e5a7d4cc1976f31957e78d357f3d9d6 ;;
+            arm64) expected=653c10062eb74d324847a1c866f0d6b70f8c3cbe006c297bfbc7aa80da92e0ee ;;
+            *) exit 1 ;;
+          esac
+          curl -fLsS --retry 1 --retry-delay 2 -o "$RUNNER_TEMP/release.deb" "https://github.com/linsky-dev/Xunshu/releases/download/v0.20.0-rc.1-r29/Xunshu-UOS-0.20.0-rc.1-R29-$ARCH.deb"
+          echo "$expected  $RUNNER_TEMP/release.deb" | sha256sum -c -
+          test "$(dpkg-deb -f "$RUNNER_TEMP/release.deb" Architecture)" = "$ARCH"
+          test "$(dpkg-deb -f "$RUNNER_TEMP/release.deb" Version)" = '0.20.0~rc.1-29'
+          dpkg-deb -x "$RUNNER_TEMP/release.deb" "$RUNNER_TEMP/unpacked"
+          python3 scripts/audit-linux-abi.py --architecture "$ARCH" --max-glibc 2.28 "$RUNNER_TEMP/unpacked/opt/xunshu-test/"{xs-ui,xunshu,xs-content-worker,xs-model-worker,xs-install,resources/libonnxruntime.so}
       - name: 准备锁定依赖和兼容编译器
+        if: inputs.source == 'build'
         run: |
           set -euo pipefail
           test "$(uname -m)" = "$CPU"
@@ -56,6 +79,7 @@ jobs:
           EOF
           chmod +x "$RUNNER_TEMP/cc"
       - name: 编译五个原生程序并生成许可清单
+        if: inputs.source == 'build'
         run: |
           set -euo pipefail
           target="$CPU-unknown-linux-gnu"
@@ -75,6 +99,7 @@ jobs:
           cargo metadata --locked --offline --format-version 1 > target/metadata.json
           python3 scripts/collect_licenses.py target/metadata.json --output target/notices
       - name: 校验离线资源并生成 DEB
+        if: inputs.source == 'build'
         run: |
           set -euo pipefail
           curl -fLsS --retry 1 --retry-delay 2 -o target/resources.deb "https://github.com/linsky-dev/Xunshu/releases/download/v0.18.0-alpha.11/Xunshu-UOS-$ARCH-Test.deb"
@@ -98,6 +123,7 @@ jobs:
           fi
           python3 scripts/verify-install.py --installer "$app/xs-install" --payload "$app" --temp-root "$RUNNER_TEMP"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: inputs.source == 'build'
         with:
           name: Xunshu-UOS-${{ matrix.arch }}-${{ github.run_id }}
           path: rust/target/packages/
