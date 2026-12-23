@@ -1,0 +1,49 @@
+name: Windows 7 x64 兼容构建
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      TOOLCHAIN: nightly-2026-10-22
+      TARGET: x86_64-win7-windows-gnu
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '4'
+      CARGO_TARGET_X86_64_WIN7_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+      CC_x86_64_win7_windows_gnu: x86_64-w64-mingw32-gcc
+      CXX_x86_64_win7_windows_gnu: x86_64-w64-mingw32-g++
+      AR_x86_64_win7_windows_gnu: x86_64-w64-mingw32-ar
+    defaults:
+      run:
+        working-directory: rust
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: 准备 Windows 7 交叉工具链与标准库源代码
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-win32
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component rust-src
+          cargo +"$TOOLCHAIN" -V
+      - name: 为 Win7 单独编译标准库、主程序和所有子进程
+        run: |
+          cargo +"$TOOLCHAIN" build --locked --workspace --bins --release --target "$TARGET" -Zbuild-std=std,panic_abort
+          mkdir -p ../win7-bin
+          for name in xs-ui xunshu xs-install xs-content-worker xs-model-worker; do
+            file="target/$TARGET/release/$name.exe"
+            cp "$file" ../win7-bin/
+            x86_64-w64-mingw32-objdump -p "$file" > "$RUNNER_TEMP/$name.imports"
+            grep -E 'DLL Name:|GetSystemTimePreciseAsFileTime|WaitOnAddress|SetThreadDescription' "$RUNNER_TEMP/$name.imports" || true
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: win7-bin
+          path: win7-bin/*.exe
+          retention-days: 2
+          if-no-files-found: error
