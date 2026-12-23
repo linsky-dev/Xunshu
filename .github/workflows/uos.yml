@@ -1,0 +1,92 @@
+name: 统信 UOS 双架构打包与验收
+on:
+  workflow_dispatch:
+  push:
+    branches: [uos-ci]
+permissions:
+  contents: read
+concurrency:
+  group: uos-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  deb:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, arch: amd64, cpu: x86_64}
+          - {os: ubuntu-24.04-arm, arch: arm64, cpu: aarch64}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 65
+    defaults:
+      run:
+        working-directory: rust
+        shell: bash
+    env:
+      ARCH: ${{ matrix.arch }}
+      CPU: ${{ matrix.cpu }}
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '4'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: 准备锁定依赖和兼容编译器
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$CPU"
+          rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+          cargo fetch --locked
+          python3 -m venv "$RUNNER_TEMP/tool"
+          echo 'ziglang==0.15.2 --hash=sha256:806316453d1ede7174ed3fefb8e5348154629089c3bb5fe812dfd0e172fac130 --hash=sha256:edc0aa60ec964a4cf462d40f68d7de242ddf37fd9a80f2afaee6397059463230' > "$RUNNER_TEMP/zig.txt"
+          "$RUNNER_TEMP/tool/bin/pip" install --require-hashes -r "$RUNNER_TEMP/zig.txt"
+          cat > "$RUNNER_TEMP/cc" <<'EOF'
+          #!/bin/bash
+          set -eu
+          args=()
+          for arg in "$@"; do
+            if [[ "$arg" != "--target=$CPU-unknown-linux-gnu" ]]; then args+=("$arg"); fi
+          done
+          exec "$RUNNER_TEMP/tool/bin/python" -m ziglang cc -target "$CPU-linux-gnu.2.28" "${args[@]}"
+          EOF
+          chmod +x "$RUNNER_TEMP/cc"
+      - name: 编译五个原生程序并生成许可清单
+        run: |
+          set -euo pipefail
+          target="$CPU-unknown-linux-gnu"
+          export "CC_${CPU}_unknown_linux_gnu=$RUNNER_TEMP/cc"
+          export "CARGO_TARGET_${CPU^^}_UNKNOWN_LINUX_GNU_LINKER=$RUNNER_TEMP/cc"
+          cargo build --locked --offline --release --workspace --bins --target "$target"
+          cargo metadata --locked --offline --format-version 1 > target/metadata.json
+          python3 scripts/collect_licenses.py target/metadata.json --output target/notices
+      - name: 校验离线资源并生成 DEB
+        run: |
+          set -euo pipefail
+          curl -fLsS --retry 1 --retry-delay 2 -o target/resources.deb "https://github.com/linsky-dev/Xunshu/releases/download/v0.18.0-alpha.11/Xunshu-UOS-$ARCH-Test.deb"
+          python3 scripts/package-uos.py --arch "$ARCH" --bins "target/$CPU-unknown-linux-gnu/release" --notices target/notices --base target/resources.deb --out target/packages
+          cd target/packages
+          sha256sum *.deb > SHA256SUMS
+          test "$(dpkg-deb -f ./*.deb Architecture)" = "$ARCH"
+          dpkg-deb -x ./*.deb "$RUNNER_TEMP/unpacked"
+          for name in xs-ui xunshu xs-content-worker xs-model-worker xs-install; do
+            cmp "../$CPU-unknown-linux-gnu/release/$name" "$RUNNER_TEMP/unpacked/opt/xunshu-test/$name"
+          done
+      - name: 原生界面、正文、OCR 与回滚
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb xauth fonts-noto-cjk libgl1-mesa-dri libgl1 libegl1 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
+          app="$RUNNER_TEMP/unpacked/opt/xunshu-test"
+          bash crates/xs-ui/verify-xvfb.sh "$app/xs-ui" "$app/xunshu" "$RUNNER_TEMP"
+          if [[ "$ARCH" == arm64 ]]; then
+            bash scripts/verify-arm64-egl.sh "$app/xs-ui" "$RUNNER_TEMP/egl"
+          fi
+          python3 scripts/verify-install.py --installer "$app/xs-install" --payload "$app" --temp-root "$RUNNER_TEMP"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Xunshu-UOS-${{ matrix.arch }}-${{ github.run_id }}
+          path: rust/target/packages/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
