@@ -2,7 +2,7 @@ name: 统信 UOS 双架构打包与验收
 on:
   workflow_dispatch:
   push:
-    branches: [uos-ci]
+    branches: [uos-ci, uos-ci-native]
 permissions:
   contents: read
 concurrency:
@@ -38,6 +38,10 @@ jobs:
           test "$(uname -m)" = "$CPU"
           rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
           cargo fetch --locked
+          if [[ "$ARCH" == arm64 ]]; then
+            docker pull quay.io/pypa/manylinux_2_28_aarch64:latest
+            exit 0
+          fi
           python3 -m venv "$RUNNER_TEMP/tool"
           echo 'ziglang==0.15.2 --hash=sha256:806316453d1ede7174ed3fefb8e5348154629089c3bb5fe812dfd0e172fac130 --hash=sha256:edc0aa60ec964a4cf462d40f68d7de242ddf37fd9a80f2afaee6397059463230' > "$RUNNER_TEMP/zig.txt"
           "$RUNNER_TEMP/tool/bin/pip" install --require-hashes -r "$RUNNER_TEMP/zig.txt"
@@ -55,9 +59,19 @@ jobs:
         run: |
           set -euo pipefail
           target="$CPU-unknown-linux-gnu"
-          export "CC_${CPU}_unknown_linux_gnu=$RUNNER_TEMP/cc"
-          export "CARGO_TARGET_${CPU^^}_UNKNOWN_LINUX_GNU_LINKER=$RUNNER_TEMP/cc"
-          cargo build --locked --offline --release --workspace --bins --target "$target"
+          if [[ "$ARCH" == arm64 ]]; then
+            # 在原生 ARM64 上使用 GNU 链接器，保留编译器要求的 Cortex-A53 勘误处理。
+            docker run --rm --network none --user "$(id -u):$(id -g)" \
+              -v "$(rustc --print sysroot):/rust:ro" -v "$HOME/.cargo/registry:/cargo/registry" \
+              -v "$PWD:/work" -w /work -e HOME=/tmp -e CARGO_HOME=/cargo \
+              -e CARGO_PROFILE_RELEASE_LTO -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS -e CARGO_BUILD_JOBS \
+              quay.io/pypa/manylinux_2_28_aarch64:latest bash -ec \
+              'export PATH=/rust/bin:$PATH; cargo build --locked --offline --release --workspace --bins --target aarch64-unknown-linux-gnu'
+          else
+            export "CC_${CPU}_unknown_linux_gnu=$RUNNER_TEMP/cc"
+            export "CARGO_TARGET_${CPU^^}_UNKNOWN_LINUX_GNU_LINKER=$RUNNER_TEMP/cc"
+            cargo build --locked --offline --release --workspace --bins --target "$target"
+          fi
           cargo metadata --locked --offline --format-version 1 > target/metadata.json
           python3 scripts/collect_licenses.py target/metadata.json --output target/notices
       - name: 校验离线资源并生成 DEB
