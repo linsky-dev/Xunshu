@@ -98,11 +98,22 @@ jobs:
           fi
           cargo metadata --locked --offline --format-version 1 > target/metadata.json
           python3 scripts/collect_licenses.py target/metadata.json --output target/notices
+      - name: 固定跨版本升级的旧包及离线资源
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          case "$ARCH" in
+            amd64) expected=2c35bc658d8c05ff3d7cf8eb5d3dffad23ed97907bc6649132f11b415d89055f ;;
+            arm64) expected=a8c8a83caff4334488423286487086fc08806243ab86b7ffee5bc020033131e1 ;;
+            *) exit 1 ;;
+          esac
+          curl -fLsS --retry 1 --retry-delay 2 -o target/resources.deb "https://github.com/linsky-dev/Xunshu/releases/download/v0.18.0-alpha.11/Xunshu-UOS-$ARCH-Test.deb"
+          echo "$expected  target/resources.deb" | sha256sum -c -
+          dpkg-deb -x target/resources.deb "$RUNNER_TEMP/previous"
       - name: 校验离线资源并生成 DEB
         if: inputs.source == 'build'
         run: |
           set -euo pipefail
-          curl -fLsS --retry 1 --retry-delay 2 -o target/resources.deb "https://github.com/linsky-dev/Xunshu/releases/download/v0.18.0-alpha.11/Xunshu-UOS-$ARCH-Test.deb"
           python3 scripts/package-uos.py --arch "$ARCH" --bins "target/$CPU-unknown-linux-gnu/release" --notices target/notices --base target/resources.deb --out target/packages
           cd target/packages
           sha256sum *.deb > SHA256SUMS
@@ -123,6 +134,9 @@ jobs:
             bash scripts/verify-arm64-egl.sh "$app/xs-ui" "$RUNNER_TEMP/egl"
           fi
           python3 scripts/verify-install.py --installer "$app/xs-install" --payload "$app" --temp-root "$RUNNER_TEMP"
+      - name: 应用级跨版本升级、监听回填与卸载保留数据
+        run: |
+          python3 scripts/verify-uos-upgrade.py --before "$RUNNER_TEMP/previous/opt/xunshu-test" --after "$RUNNER_TEMP/unpacked/opt/xunshu-test" --temp-root "$RUNNER_TEMP"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: inputs.source == 'build'
         with:
