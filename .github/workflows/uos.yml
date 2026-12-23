@@ -3,14 +3,20 @@ on:
   workflow_dispatch:
     inputs:
       source:
-        description: 选择从源码打包或直接复验已发布的 R29
+        description: 从源码打包、复验构建制品或复验旧版 R29
         type: choice
         default: build
         options:
           - build
+          - artifact
           - release-r29
+      build_id:
+        description: 仅 artifact 模式需要，填写本仓库 main 已通过的 UOS 构建编号
+        type: string
+        required: false
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: uos-${{ github.ref }}-${{ inputs.source }}
   cancel-in-progress: true
@@ -38,6 +44,27 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: 获取已通过验证的主分支构建制品
+        if: inputs.source == 'artifact'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.build_id }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          test "$(uname -m)" = "$CPU"
+          meta=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq '[.head_repository.full_name,.head_branch,.path,.event,.conclusion] | join(" ")')
+          test "$meta" = "$GITHUB_REPOSITORY main .github/workflows/uos.yml workflow_dispatch success"
+          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n "Xunshu-UOS-$ARCH-$RUN_ID" -D "$RUNNER_TEMP/candidate"
+          cd "$RUNNER_TEMP/candidate"
+          file="Xunshu-UOS-0.20.0-rc.1-R31-$ARCH.deb"
+          test "$(sha256sum "$file")" = "$(cat SHA256SUMS)"
+          sha256sum "$file"
+          stat -c %s "$file"
+          test "$(dpkg-deb -f "$file" Architecture)" = "$ARCH"
+          test "$(dpkg-deb -f "$file" Version)" = '0.20.0~rc.1-31'
+          dpkg-deb -f "$file" Installed-Size
+          dpkg-deb -x "$file" "$RUNNER_TEMP/unpacked"
       - name: 下载并验证公开的 R29 安装包
         if: inputs.source == 'release-r29'
         run: |
@@ -131,13 +158,26 @@ jobs:
           sudo apt-get install -y xvfb xauth fonts-noto-cjk libgl1-mesa-dri libgl1 libegl1 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
           app="$RUNNER_TEMP/unpacked/opt/xunshu-test"
           extra=()
-          if [[ "${{ inputs.source }}" == build ]]; then extra+=(--legacy-settings); fi
+          if [[ "${{ inputs.source }}" != release-r29 ]]; then extra+=(--legacy-settings); fi
           python3 scripts/verify-uos-office.py "$app" --temp-root "$RUNNER_TEMP" "${extra[@]}"
           bash crates/xs-ui/verify-xvfb.sh "$app/xs-ui" "$app/xunshu" "$RUNNER_TEMP"
           if [[ "$ARCH" == arm64 ]]; then
             bash scripts/verify-arm64-egl.sh "$app/xs-ui" "$RUNNER_TEMP/egl"
           fi
           python3 scripts/verify-install.py --installer "$app/xs-install" --payload "$app" --temp-root "$RUNNER_TEMP"
+      - name: 从 R29 原索引启动旧配置，核对窗口、正文与主动保存
+        if: inputs.source != 'release-r29'
+        run: |
+          set -euo pipefail
+          case "$ARCH" in
+            amd64) expected=f51ee51ee48b994daf15f3b9dbcde20c3e5a7d4cc1976f31957e78d357f3d9d6 ;;
+            arm64) expected=653c10062eb74d324847a1c866f0d6b70f8c3cbe006c297bfbc7aa80da92e0ee ;;
+            *) exit 1 ;;
+          esac
+          curl -fLsS --retry 1 --retry-delay 2 -o "$RUNNER_TEMP/r29.deb" "https://github.com/linsky-dev/Xunshu/releases/download/v0.20.0-rc.1-r29/Xunshu-UOS-0.20.0-rc.1-R29-$ARCH.deb"
+          echo "$expected  $RUNNER_TEMP/r29.deb" | sha256sum -c -
+          dpkg-deb -x "$RUNNER_TEMP/r29.deb" "$RUNNER_TEMP/r29"
+          python3 scripts/verify-uos-settings.py --before "$RUNNER_TEMP/r29/opt/xunshu-test" --after "$RUNNER_TEMP/unpacked/opt/xunshu-test" --temp-root "$RUNNER_TEMP"
       - name: 应用级跨版本升级、监听回填与卸载保留数据
         run: |
           python3 scripts/verify-uos-upgrade.py --before "$RUNNER_TEMP/previous/opt/xunshu-test" --after "$RUNNER_TEMP/unpacked/opt/xunshu-test" --temp-root "$RUNNER_TEMP"
