@@ -35,6 +35,7 @@ jobs:
       - name: 为 Win7 单独编译标准库、主程序和所有子进程
         run: |
           curl --fail --location --silent --show-error https://static.crates.io/crates/arboard/arboard-3.7.0.crate -o arboard-3.7.0.crate
+          curl --fail --location --silent --show-error https://static.crates.io/crates/windows-sys/windows-sys-0.61.2.crate -o windows-sys-0.61.2.crate
           python3 scripts/prepare-win7.py
           cargo +"$TOOLCHAIN" build --locked --workspace --bins --release --target "$TARGET" -Zbuild-std=std,panic_abort
           mkdir -p ../win7-bin
@@ -44,6 +45,7 @@ jobs:
             x86_64-w64-mingw32-objdump -p "$file" > "$RUNNER_TEMP/$name.imports"
             if grep -Ei 'DLL Name: (combase|bcryptprimitives|api-ms-win-core-|libgcc|libwinpthread)|GetSystemTimePreciseAsFileTime|WaitOnAddress|SetThreadDescription|SetProcessInformation|PathCchStripPrefix|RoOriginateErrorW' "$RUNNER_TEMP/$name.imports"; then
               echo "::error::$name 仍引用不兼容接口"
+              grep -E -A 4 "DLL Name: (combase|api-ms-win-core-|bcryptprimitives)" "$RUNNER_TEMP/$name.imports" || true
               exit 1
             fi
           done
@@ -52,4 +54,34 @@ jobs:
           name: win7-bin
           path: win7-bin/*.exe
           retention-days: 2
+          if-no-files-found: error
+  installer:
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: win7-bin
+          path: win7-bin
+      - name: 构建独立安装包并复核解包文件
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest 'https://github.com/linsky-dev/Xunshu/releases/download/v0.20.0-rc.1-r29/Xunshu-Setup-0.20.0-rc.1-R29-win64.exe' -OutFile base.exe
+          Invoke-WebRequest 'https://github.com/pal1000/mesa-dist-win/releases/download/24.3.4/mesa3d-24.3.4-release-msvc.7z' -OutFile mesa.7z
+          $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          if (!(Test-Path -LiteralPath $iscc)) { throw '缺少 Inno Setup 6' }
+          & ./rust/scripts/acceptance/build-compatible.ps1 -WorkDir "$PWD\win7-check" -BaseInstaller base.exe -MesaArchive mesa.7z -BinaryDir win7-bin -Compiler $iscc -Win7
+      - name: 测试文件名、正文与软件渲染窗口
+        shell: pwsh
+        run: python -X utf8 rust/scripts/verify-windows-compatible.py win7-check/verified --win7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Xunshu-Win7-SP1-x64-preview
+          path: win7-check/output/*
+          retention-days: 14
           if-no-files-found: error

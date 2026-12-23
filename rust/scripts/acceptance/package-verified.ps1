@@ -5,7 +5,9 @@
     [string]$TemplateVersion = '0.20.0-rc.1',
     [string]$OutputDir = (Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path 'dist\candidate-rebuild'),
     [string]$ArchivePath = (Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path 'dist\Xunshu-Candidate-rebuild-win64.zip'),
-    [string]$CandidateRevision = ''
+    [string]$CandidateRevision = '',
+    [string]$MesaDir = '',
+    [switch]$Win7
 )
 
 $ErrorActionPreference = 'Stop'
@@ -104,6 +106,9 @@ New-Item -ItemType Directory -Path $outDir | Out-Null
 $zipTemp = "$zipPath.partial-$([Guid]::NewGuid().ToString('N'))"
 try {
     foreach ($entry in $templateManifest.files.PSObject.Properties) {
+        # Win7 的模型运行库静态依赖 Win8，兼容版只保留字体、PDFium 和普通正文提取。
+        if ($Win7 -and $entry.Name -match '^resources/' -and $entry.Name -notmatch '^resources/(fonts/|pdfium\.dll$|PDFium-LICENSES/)') { continue }
+        if ($Win7 -and $entry.Name -match '^(msvcp|vcruntime).*\.dll$') { continue }
         $destination = [IO.Path]::GetFullPath((Join-Path $outDir $entry.Name))
         if (-not $destination.StartsWith(($outDir.TrimEnd('\')+'\'), [StringComparison]::OrdinalIgnoreCase)) { throw '非法载荷路径' }
         [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination)) | Out-Null
@@ -115,6 +120,25 @@ try {
         $built = Join-Path $binaryPath $name
         if (-not (Test-Path -LiteralPath $built -PathType Leaf)) { throw "新 Release 构建缺少 $built" }
         Copy-Item -LiteralPath $built -Destination (Join-Path $outDir $name) -Force
+    }
+
+    if ($MesaDir) {
+        $compat = Join-Path $outDir 'software-gl'
+        [void][IO.Directory]::CreateDirectory($compat)
+        $expected = @{
+            'opengl32.dll' = '419ab7c45f86300acef8eee53414c639a26893fbd7adb24ba9b8f7700855604c'
+            'libglapi.dll' = '38c0c712138e313f72b9fa113e8bc00019915cedff5f0659471fdb63e9b3b392'
+            'libgallium_wgl.dll' = '6ba1d46ae560f051a32b576c34e794a256df23572fdc82c602585d65cca69569'
+        }
+        foreach ($name in $expected.Keys) {
+            $source = Join-Path $MesaDir $name
+            if ((Get-Sha256Hex $source) -ne $expected[$name]) { throw "图形兼容库摘要错误 $name" }
+            Copy-Item -LiteralPath $source -Destination $compat
+        }
+        Copy-Item -LiteralPath (Join-Path $outDir 'xs-ui.exe') -Destination (Join-Path $compat 'xs-software.exe')
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\..\licenses\mesa-win-24.3.4') -Destination (Join-Path $compat 'licenses') -Recurse
+    } elseif ($Win7) {
+        throw 'Win7 兼容版必须包含软件渲染组件'
     }
 
     # 随包提供与桌面版本相同的原生 PDF 解析器。缺组件时打包失败，避免静默退化。

@@ -10,19 +10,36 @@
   #define CandidateRevision "R27"
 #endif
 
+#ifdef LegacyWin7
+  #define AppKey "Xunshu.Win7.020"
+  #define ProfileName "Xunshu-Win7-020"
+  #define DisplayName "寻枢（Win7 兼容预览版）"
+  #define PlatformName "win7-x64"
+#else
+  #define AppKey "Xunshu.Candidate.020"
+  #define ProfileName "Xunshu-Candidate-020"
+  #define DisplayName "寻枢（候选版）"
+  #define PlatformName "win64"
+#endif
+
 [Setup]
-AppId=Xunshu.Candidate.020
-AppName=寻枢（候选版）
+#ifdef LegacyWin7
+MinVersion=6.1sp1
+#else
+MinVersion=10.0
+#endif
+AppId={#AppKey}
+AppName={#DisplayName}
 AppVersion={#AppVersion} {#CandidateRevision}
 AppPublisher=Xunshu Local Search
-DefaultDirName={localappdata}\Programs\Xunshu-Candidate-020
-DefaultGroupName=寻枢（候选版）
+DefaultDirName={localappdata}\Programs\{#ProfileName}
+DefaultGroupName={#DisplayName}
 PrivilegesRequired=lowest
 Uninstallable=not ExtractOnly
 UsePreviousAppDir=no
 UsePreviousTasks=no
 OutputDir=..\..\dist\installer
-OutputBaseFilename=Xunshu-Setup-{#AppVersion}-{#CandidateRevision}-win64
+OutputBaseFilename=Xunshu-Setup-{#AppVersion}-{#CandidateRevision}-{#PlatformName}
 Compression=lzma2/normal
 SolidCompression=yes
 WizardStyle=modern
@@ -41,11 +58,11 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; Check: not Extract
 Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\寻枢（候选版）"; Filename: "{app}\xs-ui.exe"; Parameters: "--data-dir ""{localappdata}\Xunshu-Candidate-020"""; IconFilename: "{app}\xunshu.ico"; Check: not ExtractOnly
-Name: "{autodesktop}\寻枢（候选版）"; Filename: "{app}\xs-ui.exe"; Parameters: "--data-dir ""{localappdata}\Xunshu-Candidate-020"""; IconFilename: "{app}\xunshu.ico"; Tasks: desktopicon; Check: not ExtractOnly
+Name: "{group}\{#DisplayName}"; Filename: "{app}\xs-ui.exe"; Parameters: "--data-dir ""{localappdata}\{#ProfileName}"""; IconFilename: "{app}\xunshu.ico"; Check: not ExtractOnly
+Name: "{autodesktop}\{#DisplayName}"; Filename: "{app}\xs-ui.exe"; Parameters: "--data-dir ""{localappdata}\{#ProfileName}"""; IconFilename: "{app}\xunshu.ico"; Tasks: desktopicon; Check: not ExtractOnly
 
 [Run]
-Filename: "{app}\xs-ui.exe"; Parameters: "--data-dir ""{localappdata}\Xunshu-Candidate-020"""; Description: "启动寻枢（候选版）"; Flags: nowait postinstall skipifsilent; Check: not ExtractOnly
+Filename: "{app}\xs-ui.exe"; Parameters: "--data-dir ""{localappdata}\{#ProfileName}"""; Description: "启动{#DisplayName}"; Flags: nowait postinstall skipifsilent; Check: not ExtractOnly
 
 [Code]
 // 只解包用于校验和离线重建，不创建快捷方式、卸载项或运行应用。

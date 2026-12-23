@@ -1,4 +1,4 @@
-"""仅在一次性构建目录生成 Win7 专用的剪贴板依赖。保留原始 crate 和许可。"""
+"""仅在一次性构建目录调整 Win7 的剪贴板与系统绑定。保留原始 crate 和许可。"""
 from pathlib import Path
 import hashlib
 import tarfile
@@ -38,3 +38,27 @@ if raw.count(old) != 1:
 lock.write_text(raw.replace(old, 'name = "arboard"\nversion = "3.7.0"'), encoding="utf-8")
 with Path("Cargo.toml").open("a", encoding="utf-8") as manifest:
     manifest.write('\n[patch.crates-io.arboard]\npath = "target/win7-vendor/arboard-3.7.0"\n')
+
+# GNU 链接器会优先选取 windows-sys 的 raw-dylib 导入库。
+# 对 Win7 的依赖副本直接指定微软文档中的 Ole32 实现，避免加载 Win8 的 combase。
+raw = lock.read_text(encoding="utf-8")
+package = next(p for p in tomllib.loads(raw)["package"]
+               if p["name"] == "windows-sys" and p["version"] == "0.61.2")
+archive = Path("windows-sys-0.61.2.crate")
+if hashlib.sha256(archive.read_bytes()).hexdigest() != package["checksum"]:
+    raise SystemExit("系统绑定摘要不一致")
+with tarfile.open(archive) as source:
+    source.extractall("target/win7-vendor", filter="data")
+path = Path("target/win7-vendor/windows-sys-0.61.2/src/Windows/Win32/System/Com/mod.rs")
+code = path.read_text(encoding="utf-8")
+symbol = '"combase.dll" "system" fn CoTaskMemFree('
+if code.count(symbol) != 1:
+    raise SystemExit("系统内存释放接口发生变化")
+path.write_text(code.replace(symbol, symbol.replace('combase.dll', 'ole32.dll')), encoding="utf-8")
+old = ('name = "windows-sys"\nversion = "0.61.2"\nsource = "' + package["source"]
+       + '"\nchecksum = "' + package["checksum"] + '"')
+if raw.count(old) != 1:
+    raise SystemExit("系统绑定锁文件不匹配")
+lock.write_text(raw.replace(old, 'name = "windows-sys"\nversion = "0.61.2"'), encoding="utf-8")
+with Path("Cargo.toml").open("a", encoding="utf-8") as manifest:
+    manifest.write('\n[patch.crates-io.windows-sys]\npath = "target/win7-vendor/windows-sys-0.61.2"\n')
