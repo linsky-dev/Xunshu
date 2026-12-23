@@ -19,7 +19,7 @@ def make_doc(path, person):
                      '同志为测试处负责人。</w:t></w:r></w:p></w:body></w:document>')
 
 
-def verify(app, work):
+def verify(app, work, legacy_settings=False):
     docs = work / "合成文档"
     docs.mkdir()
     make_doc(docs / "关于甲等同志任职的通知.docx", "林知衡")
@@ -42,6 +42,17 @@ def verify(app, work):
     report = cli("content-rebuild")
     if not report["complete"] or report["failed"] or report["documents"] != 5:
         raise RuntimeError(report)
+    if legacy_settings:
+        # 复现旧版布尔字段。此后只允许查询，不能靠重新建库掩盖范围变化。
+        settings = work / "profile/settings.json"
+        old = json.loads(settings.read_bytes())
+        old.pop("content_mode", None)
+        old["content_follows_roots"] = True
+        original = json.dumps(old, ensure_ascii=False, indent=2).encode()
+        settings.write_bytes(original)
+        status = cli("status")
+        if status.get("ok") is False or "error" in status:
+            raise RuntimeError(status)
     cases = [
         ("search", "2027管综", pdf),
         ("search", "对照代码", "对照代码.py"),
@@ -58,12 +69,17 @@ def verify(app, work):
         if paths != ([docs / expected] if expected else []):
             raise RuntimeError((mode, query, paths))
         print("通过", mode, query, expected or "无正文命中")
+    if legacy_settings:
+        if settings.read_bytes() != original:
+            raise RuntimeError("只读查询意外改写旧设置")
+        print("旧版 content_follows_roots 加载通过，原配置字节不变，原索引命中通过")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", type=Path)
     parser.add_argument("--temp-root", type=Path, required=True)
+    parser.add_argument("--legacy-settings", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=str(args.temp_root.resolve()), prefix="xs-office-") as root:
-        verify(args.app.resolve(), Path(root))
+        verify(args.app.resolve(), Path(root), args.legacy_settings)

@@ -61,6 +61,7 @@ jobs:
           test "$(uname -m)" = "$CPU"
           rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
           cargo fetch --locked
+          cargo test --locked --offline -p xs-platform --lib settings::tests
           if [[ "$ARCH" == arm64 ]]; then
             docker pull quay.io/pypa/manylinux_2_28_aarch64@sha256:1f465d74b21124b939ef162897c89b92d97d287e3e82480618edd5a9ae5126a6
             exit 0
@@ -118,6 +119,7 @@ jobs:
           cd target/packages
           sha256sum *.deb > SHA256SUMS
           test "$(dpkg-deb -f ./*.deb Architecture)" = "$ARCH"
+          test "$(dpkg-deb -f ./*.deb Version)" = '0.20.0~rc.1-31'
           dpkg-deb -x ./*.deb "$RUNNER_TEMP/unpacked"
           for name in xs-ui xunshu xs-content-worker xs-model-worker xs-install; do
             cmp "../$CPU-unknown-linux-gnu/release/$name" "$RUNNER_TEMP/unpacked/opt/xunshu-test/$name"
@@ -128,7 +130,9 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y xvfb xauth fonts-noto-cjk libgl1-mesa-dri libgl1 libegl1 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
           app="$RUNNER_TEMP/unpacked/opt/xunshu-test"
-          python3 scripts/verify-uos-office.py "$app" --temp-root "$RUNNER_TEMP"
+          extra=()
+          if [[ "${{ inputs.source }}" == build ]]; then extra+=(--legacy-settings); fi
+          python3 scripts/verify-uos-office.py "$app" --temp-root "$RUNNER_TEMP" "${extra[@]}"
           bash crates/xs-ui/verify-xvfb.sh "$app/xs-ui" "$app/xunshu" "$RUNNER_TEMP"
           if [[ "$ARCH" == arm64 ]]; then
             bash scripts/verify-arm64-egl.sh "$app/xs-ui" "$RUNNER_TEMP/egl"

@@ -124,7 +124,7 @@ impl Scope {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "SettingsInput")]
 pub struct Settings {
     pub version: u32,
     #[serde(default)]
@@ -150,6 +150,70 @@ pub struct Settings {
     /// 旧版 `settings.json` 缺少该字段时默认为空映射，不影响既有配置加载或 `scope_token`。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub root_identities: BTreeMap<String, FileIdentity>,
+}
+/// 只在读入时兼容早期 v1 的布尔开关。直接解析原始字节，保留重复键和未知键检查。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingsInput {
+    version: u32,
+    #[serde(default)]
+    setup_state: SetupState,
+    #[serde(default)]
+    reminder_count: u8,
+    #[serde(default)]
+    mode: SpeedMode,
+    #[serde(default)]
+    roots: Vec<Scope>,
+    #[serde(default)]
+    content_roots: Vec<Scope>,
+    #[serde(default)]
+    content_enabled: bool,
+    content_mode: Option<ContentScopeMode>,
+    #[serde(default, deserialize_with = "legacy_follow_flag")]
+    content_follows_roots: Option<bool>,
+    #[serde(default)]
+    ocr_enabled: bool,
+    #[serde(default)]
+    semantic_enabled: bool,
+    #[serde(default)]
+    root_identities: BTreeMap<String, FileIdentity>,
+}
+
+fn legacy_follow_flag<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<bool>, D::Error> {
+    // 缺失走默认值，显式 null、数字和字符串均不是有效开关。
+    bool::deserialize(deserializer).map(Some)
+}
+
+impl From<SettingsInput> for Settings {
+    fn from(input: SettingsInput) -> Self {
+        // 新字段优先。加载时不联动重写正文根或磁盘文件，以免扩大范围或使原索引失效。
+        let content_mode = input.content_mode.or_else(|| {
+            input.content_follows_roots.map(|follow| {
+                if !input.content_enabled {
+                    ContentScopeMode::Disabled
+                } else if follow {
+                    ContentScopeMode::FollowName
+                } else {
+                    ContentScopeMode::Independent
+                }
+            })
+        });
+        Self {
+            version: input.version,
+            setup_state: input.setup_state,
+            reminder_count: input.reminder_count,
+            mode: input.mode,
+            roots: input.roots,
+            content_roots: input.content_roots,
+            content_enabled: input.content_enabled,
+            content_mode,
+            ocr_enabled: input.ocr_enabled,
+            semantic_enabled: input.semantic_enabled,
+            root_identities: input.root_identities,
+        }
+    }
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -674,6 +738,62 @@ mod tests {
     fn synthetic_root(name: &str) -> String {
         let path = std::env::temp_dir().join(name);
         path.to_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn legacy_follow_flag_preserves_scope_and_only_writes_current_schema() {
+        for (enabled, follow, explicit, expected) in [
+            (true, true, None, ContentScopeMode::FollowName),
+            (true, false, None, ContentScopeMode::Independent),
+            (false, true, None, ContentScopeMode::Disabled),
+            (false, false, None, ContentScopeMode::Disabled),
+            (
+                true,
+                true,
+                Some("independent"),
+                ContentScopeMode::Independent,
+            ),
+            (
+                true,
+                false,
+                Some("follow_name"),
+                ContentScopeMode::FollowName,
+            ),
+        ] {
+            let mut raw = serde_json::json!({
+                "version": 1, "content_enabled": enabled, "content_follows_roots": follow,
+                "roots": [{"path": synthetic_root("xs-legacy-name")}],
+                "content_roots": [{"path": synthetic_root("xs-legacy-body"), "extensions":["pdf"]}],
+                "ocr_enabled": true, "semantic_enabled": true
+            });
+            if let Some(mode) = explicit {
+                raw["content_mode"] = mode.into();
+            }
+            let read = Settings::decode(&serde_json::to_vec(&raw).unwrap()).unwrap();
+            assert_eq!(read.content_mode, Some(expected));
+            raw.as_object_mut().unwrap().remove("content_follows_roots");
+            raw["content_mode"] = serde_json::to_value(expected).unwrap();
+            let current = Settings::decode(&serde_json::to_vec(&raw).unwrap()).unwrap();
+            assert_eq!(read, current);
+            let out = serde_json::to_vec(&read).unwrap();
+            assert!(!String::from_utf8_lossy(&out).contains("content_follows_roots"));
+            assert_eq!(Settings::decode(&out).unwrap(), current);
+        }
+    }
+
+    #[test]
+    fn legacy_follow_flag_keeps_strict_validation() {
+        for raw in [
+            r#"{"version":1,"content_follows_roots":true,"content_follows_roots":false}"#,
+            r#"{"version":1,"content_follows_roots":false,"unknown":1}"#,
+            r#"{"version":1,"content_follows_roots":null}"#,
+            r#"{"version":1,"content_follows_roots":"true"}"#,
+            r#"{"version":1,"content_follows_roots":1}"#,
+            r#"{"version":2,"content_follows_roots":true}"#,
+            r#"{"version":1,"content_follows_roots":true,"content_mode":"follow_name","content_enabled":false}"#,
+        ] {
+            assert!(Settings::decode(raw.as_bytes()).is_err(), "{raw}");
+        }
     }
 
     #[test]

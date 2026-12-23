@@ -34,7 +34,7 @@ def package(args, stage):
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     if version != "0.20.0-rc.1":
         raise ValueError("请先核对候选修订号及 Debian 升级顺序")
-    output = args.out / f"Xunshu-UOS-{version}-R29-{arch}.deb"
+    output = args.out / f"Xunshu-UOS-{version}-R31-{arch}.deb"
     args.out.mkdir(exist_ok=True, parents=True)
     if output.exists():
         raise FileExistsError(output)
@@ -78,7 +78,7 @@ def package(args, stage):
             "libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, "
             "libegl1, libfontconfig1" + (", libgl1" if arch == "amd64" else ""))
     write(tree / "DEBIAN/control", f"""Package: xunshu-test
-Version: 0.20.0~rc.1-29
+Version: 0.20.0~rc.1-31
 Architecture: {arch}
 Section: utils
 Priority: optional
@@ -86,7 +86,7 @@ Maintainer: Xunshu contributors
 Homepage: https://github.com/linsky-dev/Xunshu
 Installed-Size: {(size + 1023) // 1024}
 Depends: {deps}
-Description: Xunshu offline desktop search (R29 candidate)
+Description: Xunshu offline desktop search (R31 candidate)
  Local file name and office document search with optional offline OCR.
 """)
     for path in [tree, *tree.rglob("*")]:
