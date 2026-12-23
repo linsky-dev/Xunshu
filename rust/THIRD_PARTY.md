@@ -1,4 +1,8 @@
-# 寻枢 R29 第三方来源与通知
+# 寻枢 R29 / R30 第三方来源与通知
+
+R30 的 Windows 包在 `software-gl` 子目录附带 [Mesa3D 24.3.4 的 x64 MSVC 发行组件](https://github.com/pal1000/mesa-dist-win/releases/tag/24.3.4)。仅使用 opengl32.dll、libglapi.dll 和 libgallium_wgl.dll。软件渲染由 LLVMpipe 提供，组件通知见 [Mesa、LLVM 和分发许可](licenses/mesa-win-24.3.4)。打包时分别校验原始归档与三个 DLL 的固定摘要。不会向系统目录安装图形库。
+
+Win7 专用构建使用 [arboard 3.7.0](https://crates.io/crates/arboard/3.7.0) 和 [windows-sys 0.61.2](https://crates.io/crates/windows-sys/0.61.2) 的固定源码，针对旧系统修改剪贴板路径处理和 CoTaskMemFree 导入，见 [构建期调整脚本](scripts/prepare-win7.py)。Win7 版本不分发下表所列 BGE、PP-OCRv5 和 ONNX Runtime。
 
 0.20.0-rc.1 R8 Windows x64 增加离线 PDFium 153.0.7999.0，来源为本机 pypdfium2 5.13.0 发行包中的 pdfium-binaries 原生组件。2026-12-13 按该分发包 RECORD 校验 18 个文件。组件、版本和原始许可位于 [assets/pdfium-win64](assets/pdfium-win64)，打包脚本核对 DLL 摘要并纳入发布清单。应用不依赖 Python。上游构建和依赖的 16 份通知随包放在 resources/PDFium-LICENSES 中。
 

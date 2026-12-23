@@ -1,4 +1,28 @@
-# 0.20.0-rc.1 R29 候选版验证范围
+# 寻枢候选版验证记录
+
+## R30 Windows 兼容性修复
+
+最后验证日期 2026-12-23。测试仅使用独立数据目录和虚构办公资料。主机为 Windows 11 x64，版本 10.0.26300。本轮未在报错用户的 Win10 和 Win7 终端实测。
+
+### Windows 10/11 x64
+
+- 图形初始化失败时，普通窗口及托盘宿主均可改用软件渲染。正常启动仍优先使用显卡驱动，软件渲染限制为两个 LLVMpipe 线程。软件渲染可能增加 CPU 用量。
+- 对照验证只在子进程内将 GLUTIN_WGL_OPENGL_DLL 指向不存在的文件。R29 退出码为 1，R30 返回 0。模拟的是 OpenGL 不可用，尚未在只支持 OpenGL 1.1 的真实显卡上复验。
+- 对最终安装包执行只解包验证。55 项载荷摘要一致，xs-ui 发布配置单元测试 95 项通过。合成样本的 8 项办公检索通过，包括文件名、DOCX 内姓名、ZIP 内正文、CSV、TXT、扫描 PDF 及代码正文排除。
+- 用 [Windows 回归脚本](scripts/verify-windows-compatible.py) 验证正常路径和模拟故障时的中文界面、正文进程、命中预览。另从托盘入口验证恢复，确认 xs-software.exe 加载的是随包 DLL，窗口正常响应，五份合成资料均能命中，退出后无遗留测试实例。
+- 标准包沿用 R29 的安装标识。升级前请先从托盘退出并备份数据，回退时使用 R29 和配套备份。测试未覆盖用户现有安装或修改其索引。
+
+### Windows 7 SP1 x64
+
+普通 R29 的 xs-ui.exe 静态引用 [GetSystemTimePreciseAsFileTime](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemtimepreciseasfiletime)，该接口最低要求 Windows 8。依赖检查还发现 WaitOnAddress、ProcessPrng、SetProcessInformation、PathCchStripPrefix 和旧系统不提供的 DLL。Win7 版单独构建标准库，使用旧版兼容的路径处理、后台线程调度及内存释放接口。Win7 不含 ONNX Runtime、OCR 和语义模型。
+
+仅检查导入表无法证明应用可用。早期 GNU 交叉构建清除了已知导入项，但 CLI 在启动时异常退出，已由打包检查拦截，未作为安装包发布。后续使用 [Rust Win7 MSVC 目标](https://doc.rust-lang.org/rustc/platform-support/win7-windows-msvc.html) 在 Windows 上构建。
+
+[最终 MSVC 构建及 Windows 运行器回归](https://github.com/linsky-dev/Xunshu/actions/runs/51294220633)通过。修正受管作业中创建正文子进程被拒绝的问题后，从该次运行下载最终安装包并在本机复测。36 项载荷摘要一致，10 个 EXE 和 DLL 的已知不兼容静态导入检查通过。默认渲染和模拟故障两条路径均能显示中文、命中正文和预览。在限制子进程脱离的 Windows 作业中重复测试通过。托盘入口在模拟图形故障下找到了 5 份合成资料，退出码为 0。
+
+两份 R30 安装包各通过 9 项扩展办公回归，覆盖 Word 姓名、Excel 第 9150 个单元格和第二张表、PPT 幻灯片及备注、OFD、PDF、ZIP 内文档和代码排除。以上均在 Windows 11 执行。随附 PDFium 的 PE 子系统版本为 10.0，仍需针对 Win7 验证 PDF 功能。静态检查不能覆盖动态加载、旧版驱动和具体系统补丁差异。
+
+## 0.20.0-rc.1 R29 候选版验证范围
 
 最后验证日期 2026-12-23。R29 发布包在本机生成。随后新增 GitHub Actions 双架构编译与发布包复验。仓库只发布源码、构建资源和通用测试，不包含用户索引、实机文件清单、截图或工作目录。
 

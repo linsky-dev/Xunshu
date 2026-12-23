@@ -1,4 +1,20 @@
-# 寻枢 R29 构建说明
+# 寻枢构建说明
+
+## Windows R30 兼容构建
+
+Windows 10/11 x64 版复用 R29 已校验的后台程序和模型资源，只替换窗口程序并加入独立软件渲染组件。Win7 SP1 x64 预览版重新构建全部五个 EXE，使用独立安装目录及数据目录。两个版本共用的打包脚本会检查发布包、Mesa 和 PDFium 的摘要，再解包新安装程序，逐项复核载荷。
+
+从仓库根目录运行以下 PowerShell 命令。指定的工作目录需要尚不存在。预先准备 [R29 Windows x64 基线包](https://github.com/linsky-dev/Xunshu/releases/tag/v0.20.0-rc.1-r29)、[Mesa 的 release-msvc 压缩包](https://github.com/pal1000/mesa-dist-win/releases/tag/24.3.4)、Inno Setup 6、完整的 MinGW 工具链及 Cargo 离线依赖。将 Mesa 归档放在 `dist/resources`，安装程序放在 `dist/installer`。
+
+```powershell
+./rust/scripts/cargo-gnu.ps1 build -p xs-ui --release --locked --offline --bin xs-ui
+./rust/scripts/acceptance/build-compatible.ps1 -WorkDir "$PWD/dist/build-r30" -BinaryDir rust/target/release -BaseInstaller dist/installer/Xunshu-Setup-0.20.0-rc.1-R29-win64.exe -MesaArchive dist/resources/mesa3d-24.3.4-release-msvc.7z -Compiler (Get-Command ISCC.exe).Source
+python -X utf8 rust/scripts/verify-windows-compatible.py dist/build-r30/verified
+```
+
+Win7 专用构建请使用 [Windows 7 x64 兼容构建](https://github.com/linsky-dev/Xunshu/actions/workflows/windows7.yml) 的 Run workflow。它在一次性检出目录中为 `x86_64-win7-windows-msvc` 重建标准库，检查已知不兼容的导入，再在 Windows 运行器上打包。请下载包含安装程序和摘要的 `Xunshu-Win7-SP1-x64-preview`，中间制品 `win7-bin` 不含资源。不要在日常开发目录直接运行 prepare-win7.py，它会调整构建副本中的 Cargo.toml 和 Cargo.lock。运行器测试不替代 Windows 7 实机验证。
+
+## R29 基线
 
 使用 Rust 1.99.1 和本目录 Cargo.lock。首次离线构建前需在开发机准备好锁定依赖、对应平台工具链和资源。发布安装包及 SHA256SUMS 见 [R29 发布页](https://github.com/linsky-dev/Xunshu/releases/tag/v0.20.0-rc.1-r29)。
 
