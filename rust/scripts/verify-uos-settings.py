@@ -74,12 +74,12 @@ def verify(before, after, work):
     env = dict(os.environ, LIBGL_ALWAYS_SOFTWARE="1")
     for key in ("WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"):
         env.pop(key, None)
-    ui = subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 1280x800x24",
+    ui = subprocess.run(["xvfb-run", "-a", "-e", "/dev/stderr", "-s", "-screen 0 1280x800x24",
                          after / "xs-ui", "--data-dir", profile, "--content",
                          "--smoke-test", "--query", "林知衡"],
-                        env=env, capture_output=True, timeout=45)
-    require(ui.returncode == 0 and b"XS_UI_CONTENT_SMOKE_OK cjk_font=true" in ui.stderr,
-            "旧配置窗口验收失败 " + ui.stderr.decode(errors="replace")[-500:])
+                        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=45)
+    require(ui.returncode == 0 and b"XS_UI_CONTENT_SMOKE_OK cjk_font=true" in ui.stdout,
+            f"旧配置窗口验收失败，退出码 {ui.returncode} " + ui.stdout.decode(errors="replace")[-800:])
     print("旧配置直启原生窗口、中文字体、正文命中与预览通过")
 
     settings.write_bytes(original)
