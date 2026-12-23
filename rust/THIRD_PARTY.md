@@ -1,4 +1,6 @@
-# 寻枢 R29 / R30 第三方来源与通知
+# 寻枢 R29 / R30 / R31 第三方来源与通知
+
+R31 沿用统信双架构的离线资源。设置兼容修复未引入新的运行时依赖。
 
 R30 的 Windows 包在 `software-gl` 子目录附带 [Mesa3D 24.3.4 的 x64 MSVC 发行组件](https://github.com/pal1000/mesa-dist-win/releases/tag/24.3.4)。仅使用 opengl32.dll、libglapi.dll 和 libgallium_wgl.dll。软件渲染由 LLVMpipe 提供，组件通知见 [Mesa、LLVM 和分发许可](licenses/mesa-win-24.3.4)。打包时分别校验原始归档与三个 DLL 的固定摘要。不会向系统目录安装图形库。
 

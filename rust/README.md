@@ -28,9 +28,9 @@ Win7 专用构建请使用 [Windows 7 x64 兼容构建](https://github.com/linsk
 iscc /O"..\dist\rebuilt" /DAppVersion=0.20.0-rc.1 /DCandidateRevision=R29 /DPayloadDir="$((Resolve-Path ..\dist\candidate-r29).Path)" scripts\xunshu-setup-r27.iss
 ```
 
-## 统信 UOS
+## 统信 UOS R31
 
-以下为 Linux Bash 命令，在本目录执行。使用 Python 3.11 以上、binutils、dpkg-deb。按架构提供兼容 GLIBC 2.28 的工具链及目标标准库。交叉编译时需为目标配置 Cargo linker、CC 和 AR。本次 x86_64 使用 Zig 0.15.2 的 x86_64-linux-gnu.2.28 目标，aarch64 使用 Arm GNU 8.3 及 GLIBC 2.28 目标库。保留 vendor/glutin-winit 的 ARM64 EGL 补丁。
+以下为 Linux Bash 命令，在本目录执行。使用 Python 3.11 以上、binutils、dpkg-deb。按架构提供兼容 GLIBC 2.28 的工具链及目标标准库。交叉编译时需为目标配置 Cargo linker、CC 和 AR。R31 的 x86_64 使用 Zig 0.15.2 的 x86_64-linux-gnu.2.28 目标，aarch64 使用原生 ARM64 运行器和固定镜像的 manylinux_2_28 工具链。保留 vendor/glutin-winit 的 ARM64 EGL 补丁。具体编译参数和资源校验见[工作流](../.github/workflows/uos.yml)。
 
 从 [历史发布页](https://github.com/linsky-dev/Xunshu/releases/tag/v0.18.0-alpha.11) 下载对应架构的 Xunshu-UOS-ARCH-Test.deb，放入仓库根目录的 dist/resources。打包脚本按固定摘要验证后仅取 resources 和 self-test。五个原生程序均从本轮编译目录读取。以下示例构建 AMD64，ARM64 请改用 arch=arm64 及 target=aarch64-unknown-linux-gnu。
 
@@ -52,9 +52,9 @@ R29 在统信 V20 专业版 1070 AMD64 默认策略下因缺少有效签名被�
 
 ## 送签与回签核验
 
-[统信官方说明](https://faq.uniontech.com/desktop/app/133f) 区分本机使用和多机分发。多机部署请联系统信 400-8588-488 确认工单及提交渠道。仓库中的[申请函](docs/UOS_SIGNING_R29.md)是项目方准备的技术材料，送件人另行提供申请主体、授权证明和联系方式。工具不联网、不签发证书、不提交工单。
+[统信官方说明](https://faq.uniontech.com/desktop/app/133f) 区分本机使用和多机分发。仓库中的[申请函](docs/UOS_SIGNING_R31.md)是项目方准备的技术材料，送件人另行提供申请主体、授权证明和联系方式。工具不联网、不签发证书、不提交工单。
 
-在仓库根目录，将发布页的两个原始 DEB 放入 `dist/installer`，使用 Python 3.7 或以上版本执行下列命令。脚本核对固定摘要、生成并复读 `dist/Xunshu-UOS-R29-signing-request.zip`。压缩包只包含两个 DEB、申请函和 SHA256SUMS。
+在仓库根目录，将发布页的两个原始 DEB 放入 `dist/installer`，使用 Python 3.7 或以上版本执行下列命令。脚本核对固定摘要、生成并复读 `dist/Xunshu-UOS-R31-signing-request.zip`。压缩包只包含两个 DEB、申请函和 SHA256SUMS。需要复核旧版时，给 prepare 附加 `--revision R29`。
 
 ```sh
 python3 rust/scripts/uos-signing.py prepare
@@ -70,9 +70,10 @@ python3 rust/scripts/uos-signing.py verify --original "$ORIGINAL" --signed "$SIG
 
 ## GitHub Actions
 
-进入 [统信 UOS 双架构打包与验收](https://github.com/linsky-dev/Xunshu/actions/workflows/uos.yml)，点击 Run workflow，分支选 main。工作流仅接受手动触发，仓库权限为 contents: read。两种模式使用独立的并发分组。
+进入 [统信 UOS 双架构打包与验收](https://github.com/linsky-dev/Xunshu/actions/workflows/uos.yml)，点击 Run workflow，分支选 main。工作流仅接受手动触发，只读仓库和构建制品。各模式使用独立的并发分组。
 
 - `build` 在 AMD64 和 ARM64 原生运行器编译，核验资源与 GLIBC 要求，再做应用回归。各架构通过后上传一个包含 DEB 与 SHA256SUMS 的制品，保留 7 天。工作流不会自动发布或替换 Release。
+- `artifact` 输入已成功的主分支 UOS 构建编号，在制品留存期内直接复测 R31 两个 DEB。与 build 模式一样，会从 R29 原索引复现旧配置错误，并检查新程序的窗口、检索及保存设置行为。
 - `release-r29` 直接从 Release 下载两个已发布的 DEB，核对固定的摘要、版本、架构及 ELF 依赖，然后测试其中的程序。该模式不生成新包。
 
-两种模式都会运行 scripts/verify-uos-office.py、crates/xs-ui/verify-xvfb.sh、scripts/verify-install.py 和 scripts/verify-uos-upgrade.py。最后一项从已校验的 Alpha 11 升级，检测监听回填、恢复旧数据回退及卸载保留数据。ARM64 还会验证关闭 GLX 时的 EGL 窗口启动。运行器使用 Linux，验收覆盖应用载荷与内置安装管理器。统信系统签名校验、菜单集成及系统级升级需另行验收。
+三种模式都会运行 scripts/verify-uos-office.py、crates/xs-ui/verify-xvfb.sh、scripts/verify-install.py 和 scripts/verify-uos-upgrade.py。最后一项从已校验的 Alpha 11 升级，检测监听回填、恢复旧数据回退及卸载保留数据。ARM64 还会验证关闭 GLX 时的 EGL 窗口启动。运行器使用 Linux，验收覆盖应用载荷与内置安装管理器。统信系统签名校验、菜单集成及系统级升级需另行验收。

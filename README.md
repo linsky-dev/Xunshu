@@ -47,16 +47,18 @@
 
 ## 下载安装
 
-请选择与操作系统匹配的 **64 位** 安装包。发布说明与 SHA-256 校验清单见 [Windows R30](https://github.com/linsky-dev/Xunshu/releases/tag/v0.20.0-rc.1-r30) 和 [统信 UOS R29](https://github.com/linsky-dev/Xunshu/releases/tag/v0.20.0-rc.1-r29)。
+请选择与操作系统匹配的 **64 位** 安装包。发布说明与 SHA-256 校验清单见 [Windows R30](https://github.com/linsky-dev/Xunshu/releases/tag/v0.20.0-rc.1-r30) 和 [统信 UOS R31](https://github.com/linsky-dev/Xunshu/releases/tag/v0.20.0-rc.1-r31)。
 
 | 平台 | 安装包 | 使用前请注意 |
 | --- | --- | --- |
 | Windows 10 / 11 x64 | [下载标准版 EXE](https://github.com/linsky-dev/Xunshu/releases/download/v0.20.0-rc.1-r30/Xunshu-Setup-0.20.0-rc.1-R30-win64.exe) | 支持离线 OCR。遇到 OpenGL 初始化失败时会尝试软件渲染。 |
 | Windows 7 SP1 x64 | [下载兼容预览版 EXE](https://github.com/linsky-dev/Xunshu/releases/download/v0.20.0-rc.1-r30/Xunshu-Setup-0.20.0-rc.1-R30-win7-x64.exe) | 文件名及常规办公正文检索。无 OCR 和语义检索，尚待原生 Win7 实机验证。 |
-| 统信 UOS x86-64 | [下载 AMD64 DEB](https://github.com/linsky-dev/Xunshu/releases/download/v0.20.0-rc.1-r29/Xunshu-UOS-0.20.0-rc.1-R29-amd64.deb) | 仅供评估。统信 V20 专业版 1070 默认策略拒绝安装。 |
-| 统信 UOS ARM64 | [下载 ARM64 DEB](https://github.com/linsky-dev/Xunshu/releases/download/v0.20.0-rc.1-r29/Xunshu-UOS-0.20.0-rc.1-R29-arm64.deb) | 仅供评估。已在原生 ARM64 Linux 验证应用，尚未在统信 ARM64 上验证。 |
+| 统信 UOS x86-64 | [下载 AMD64 DEB](https://github.com/linsky-dev/Xunshu/releases/download/v0.20.0-rc.1-r31/Xunshu-UOS-0.20.0-rc.1-R31-amd64.deb) | 仅供评估。待统信签名，需要受信签名的终端请等待回签。 |
+| 统信 UOS ARM64 | [下载 ARM64 DEB](https://github.com/linsky-dev/Xunshu/releases/download/v0.20.0-rc.1-r31/Xunshu-UOS-0.20.0-rc.1-R31-arm64.deb) | 仅供评估。已在原生 ARM64 Linux 验证应用，尚未在统信 ARM64 上验证。 |
 
 **Windows 升级提示**　如遇到“egui_glow requires opengl 2.0+”，请先从托盘退出旧版，再安装 R30 标准版。如 Win7 提示找不到 `GetSystemTimePreciseAsFileTime`，请选 Win7 SP1 x64 预览版。该版使用独立目录，需要重新选择收录范围。请勿自行替换系统 DLL。两个 EXE 暂无代码签名。[查看兼容性验证](rust/VALIDATION.md)
+
+**统信升级提示**　启动时若出现“配置加载失败”并提到 `content_follows_roots`，请退出旧程序和监听进程，备份完整数据目录后覆盖安装 R31。可直接沿用旧目录和索引，无需删除配置。已经改用新版设置的用户也无需还原旧字段。[查看升级回归](https://github.com/linsky-dev/Xunshu/actions/runs/51363993937)
 
 > **统信安装提示**　两份 DEB 均待受信任签名。需要签名的终端请等待签名版本，请勿降低办公终端安全策略。SHA-256 用于校验文件完整性，不能替代安装签名。[统信官方说明](https://faq.uniontech.com/desktop/app/133f)
 
@@ -64,8 +66,8 @@
 <summary>统信架构选择、升级与回退</summary>
 
 - 在终端执行 `dpkg --print-architecture`，按输出选择安装包。龙芯 LoongArch64 需要单独构建。
-- R29 沿用 `xunshu-test` 包名，会升级同名旧包。升级前请退出程序并备份完整数据目录。由 Alpha 11 升级后，需启动监听服务才能自动补建新版正文库。回退时需同时恢复对应版本的数据备份。
-- 2026-12-23 在隔离的统信 AMD64 虚拟机中，临时放宽应用策略后完成安装、升级及卸载。恢复默认策略后原包仍被拒绝。[系统验收详情](rust/VALIDATION.md) · [送签材料](rust/docs/UOS_SIGNING_R29.md) · [回签核验](rust/README.md#送签与回签核验)
+- R31 沿用 `xunshu-test` 包名，会升级同名旧包。升级前请退出程序并备份完整数据目录。由 Alpha 11 升级后，需启动监听服务才能自动补建新版正文库。回退时需同时恢复对应版本的数据备份。
+- 旧版 R29 于 2026-12-23 在隔离的统信 AMD64 虚拟机中，临时放宽应用策略后完成安装、升级及卸载。恢复默认策略后原包仍被拒绝。[系统验收详情](rust/VALIDATION.md) · [送签材料](rust/docs/UOS_SIGNING_R31.md) · [回签核验](rust/README.md#送签与回签核验)
 
 </details>
 

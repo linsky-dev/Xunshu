@@ -1,4 +1,4 @@
-"""准备 R29 送签材料，在目标统信系统上核对回签包。不会执行包内程序。"""
+"""准备统信送签材料，在目标统信系统上核对回签包。不会执行包内程序。"""
 import argparse
 import hashlib
 from pathlib import Path
@@ -10,8 +10,14 @@ import zipfile
 
 RUST = Path(__file__).resolve().parents[1]
 ORIGINAL = {
-    "amd64": "f51ee51ee48b994daf15f3b9dbcde20c3e5a7d4cc1976f31957e78d357f3d9d6",
-    "arm64": "653c10062eb74d324847a1c866f0d6b70f8c3cbe006c297bfbc7aa80da92e0ee",
+    "R29": {
+        "amd64": "f51ee51ee48b994daf15f3b9dbcde20c3e5a7d4cc1976f31957e78d357f3d9d6",
+        "arm64": "653c10062eb74d324847a1c866f0d6b70f8c3cbe006c297bfbc7aa80da92e0ee",
+    },
+    "R31": {
+        "amd64": "5c05ce36b70f2356712bc3982bfc70d72bd4b906a77ef98aefb798eceb6fca0f",
+        "arm64": "13702a3f7f0393b46618e692827c1abcff20dc6e29af840a8eb4e4ccd83eef81",
+    },
 }
 
 
@@ -32,12 +38,12 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def prepare(packages, output):
+def prepare(packages, output, revision):
     files = {}
-    letter = RUST / "docs/UOS_SIGNING_R29.md"
+    letter = RUST / f"docs/UOS_SIGNING_{revision}.md"
     body = letter.read_text(encoding="utf-8")
-    for arch, expected in ORIGINAL.items():
-        path = packages / ("Xunshu-UOS-0.20.0-rc.1-R29-" + arch + ".deb")
+    for arch, expected in ORIGINAL[revision].items():
+        path = packages / f"Xunshu-UOS-0.20.0-rc.1-{revision}-{arch}.deb"
         require(file_hash(path) == expected, "发布摘要不符 " + path.name)
         require(any(all(field in line for field in (path.name, expected, str(path.stat().st_size)))
                     for line in body.splitlines()), "申请函与原件不符 " + path.name)
@@ -70,9 +76,9 @@ def tar_hash(path, flag):
     return result
 
 
-def compare(original, signed, arch):
+def compare(original, signed, arch, revision):
     for path in (original, signed):
-        for field, value in (("Package", "xunshu-test"), ("Version", "0.20.0~rc.1-29"),
+        for field, value in (("Package", "xunshu-test"), ("Version", f"0.20.0~rc.1-{revision[1:]}"),
                              ("Architecture", arch)):
             actual = subprocess.check_output(
                 ["/usr/bin/dpkg-deb", "-f", str(path), field], timeout=30)
@@ -84,13 +90,15 @@ def compare(original, signed, arch):
 
 def verify(original, signed, returned_sha):
     fingerprint = file_hash(original)
-    arch = next((k for k, v in ORIGINAL.items() if v == fingerprint), None)
-    require(arch, "原件不属于 R29 送签清单")
+    match = next(((rev, key) for rev, table in ORIGINAL.items()
+                  for key, value in table.items() if value == fingerprint), None)
+    require(match, "原件不属于已核准的送签清单")
+    revision, arch = match
     require(file_hash(signed) == returned_sha.lower(), "回签文件与受理渠道提供的摘要不符")
     result = subprocess.run(["/usr/bin/deepin-deb-verify", "-f", str(signed)], timeout=120)
     require(result.returncode == 0, "统信验签失败，不能发布")
     require(fingerprint != returned_sha.lower(), "回签文件仍是未签名原件")
-    compare(original, signed, arch)
+    compare(original, signed, arch, revision)
     require(file_hash(signed) == returned_sha.lower() and file_hash(original) == fingerprint,
             "核验期间文件发生变化")
     print(arch, "验签和内容比对通过，仍需在默认策略下实测安装、升级与卸载")
@@ -99,17 +107,18 @@ def verify(original, signed, returned_sha):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    bundle = commands.add_parser("prepare", help="仅打包 R29 两份原件、申请函与校验清单")
+    bundle = commands.add_parser("prepare", help="仅打包同一修订版的两份原件、申请函与校验清单")
     bundle.add_argument("--packages", type=Path, default=RUST.parent / "dist/installer")
-    bundle.add_argument("--output", type=Path,
-                        default=RUST.parent / "dist/Xunshu-UOS-R29-signing-request.zip")
+    bundle.add_argument("--revision", choices=sorted(ORIGINAL), default="R31")
+    bundle.add_argument("--output", type=Path)
     check = commands.add_parser("verify", help="在统信上核对回签包")
     check.add_argument("--original", type=Path, required=True)
     check.add_argument("--signed", type=Path, required=True)
     check.add_argument("--sha256", required=True, help="受理渠道提供的回签文件 SHA-256")
     args = parser.parse_args()
     if args.action == "prepare":
-        prepare(args.packages.resolve(), args.output.absolute())
+        output = args.output or RUST.parent / f"dist/Xunshu-UOS-{args.revision}-signing-request.zip"
+        prepare(args.packages.resolve(), output.absolute(), args.revision)
     else:
         verify(args.original.resolve(), args.signed.resolve(), args.sha256)
 
