@@ -29,10 +29,28 @@ python3 scripts/collect_licenses.py target/metadata.json --output target/notices
 python3 scripts/package-uos.py --arch "$arch" --bins "target/$target/release" --base "../dist/resources/Xunshu-UOS-$arch-Test.deb" --notices target/notices --out ../dist/installer
 ```
 
-R29 的系统级安装在统信 V20 专业版 1070 AMD64 上因签名被拒绝。经目标系统认可的签名版本仍需另行复验。候选包计划安装到 /opt/xunshu-test。升级前退出所有旧进程并备份数据。需要回退时退出新版、恢复上一版包和与其匹配的数据备份。请勿让两个版本同时写入一个索引。
+R29 在统信 V20 专业版 1070 AMD64 默认策略下因缺少有效签名被拒绝。在放宽策略的测试虚拟机上已确认安装目录为 /opt/xunshu-test。升级前退出所有旧进程并备份完整数据目录。需要回退时退出新版、恢复上一版包和与其匹配的数据备份。请勿让两个版本同时写入一个索引。
 
 历史构建脚本及旧版验证记录不作为本次发布依据。当前状态见 [验证说明](VALIDATION.md)。
 
+
+## 送签与回签核验
+
+[统信官方说明](https://faq.uniontech.com/desktop/app/133f) 区分本机使用和多机分发。多机部署请联系统信 400-8588-488 确认工单及提交渠道。仓库中的[申请函](docs/UOS_SIGNING_R29.md)是项目方准备的技术材料，送件人另行提供申请主体、授权证明和联系方式。工具不联网、不签发证书、不提交工单。
+
+在仓库根目录，将发布页的两个原始 DEB 放入 `dist/installer`，使用 Python 3.7 或以上版本执行下列命令。脚本核对固定摘要、生成并复读 `dist/Xunshu-UOS-R29-signing-request.zip`。压缩包只包含两个 DEB、申请函和 SHA256SUMS。
+
+```sh
+python3 rust/scripts/uos-signing.py prepare
+```
+
+收到回签文件后，保留原包。在对应架构的统信系统上，分别将 ORIGINAL、SIGNED 和 RETURNED_SHA256 设为送签原件路径、回签包路径和从受理渠道独立取得的回签摘要，再运行以下命令。
+
+```sh
+python3 rust/scripts/uos-signing.py verify --original "$ORIGINAL" --signed "$SIGNED" --sha256 "$RETURNED_SHA256"
+```
+
+核验包括原件身份、回签摘要、系统 deepin-deb-verify 验签、包名、版本、架构和完整控制归档及数据归档的比对。任何变化（含时间戳、重新归档或 ELF 签名）都会暂停自动放行，需向签名方核实。通过后仍须在默认策略下分别验证图形安装、菜单启动、受信旧版升级、启动监听后检索和卸载。没有受信旧版时，升级项应标为待验。验证通过前不要覆盖现有发布包。
 
 ## GitHub Actions
 
@@ -41,4 +59,4 @@ R29 的系统级安装在统信 V20 专业版 1070 AMD64 上因签名被拒绝�
 - `build` 在 AMD64 和 ARM64 原生运行器编译，核验资源与 GLIBC 要求，再做应用回归。各架构通过后上传一个包含 DEB 与 SHA256SUMS 的制品，保留 7 天。工作流不会自动发布或替换 Release。
 - `release-r29` 直接从 Release 下载两个已发布的 DEB，核对固定的摘要、版本、架构及 ELF 依赖，然后测试其中的程序。该模式不生成新包。
 
-两种模式都会运行 scripts/verify-uos-office.py、crates/xs-ui/verify-xvfb.sh 和 scripts/verify-install.py。ARM64 还会验证关闭 GLX 时的 EGL 窗口启动。运行器使用 Linux，验收覆盖应用载荷与内置安装管理器。统信系统签名校验、菜单集成及系统级升级需另行验收。
+两种模式都会运行 scripts/verify-uos-office.py、crates/xs-ui/verify-xvfb.sh、scripts/verify-install.py 和 scripts/verify-uos-upgrade.py。最后一项从已校验的 Alpha 11 升级，检测监听回填、恢复旧数据回退及卸载保留数据。ARM64 还会验证关闭 GLX 时的 EGL 窗口启动。运行器使用 Linux，验收覆盖应用载荷与内置安装管理器。统信系统签名校验、菜单集成及系统级升级需另行验收。
