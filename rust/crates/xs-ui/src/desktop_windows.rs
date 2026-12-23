@@ -285,6 +285,12 @@ fn configure_job() -> Result<Handle> {
     let job = Handle(job);
     let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
     info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    #[cfg(target_vendor = "win7")]
+    {
+        // 仅供显式申请独立内存限额 Job 的正文解析器使用。
+        info.BasicLimitInformation.LimitFlags |=
+            windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+    }
     if unsafe {
         SetInformationJobObject(
             job.0,
@@ -297,6 +303,29 @@ fn configure_job() -> Result<Handle> {
         return Err(os_error("无法设置桌面进程监管对象"));
     }
     Ok(job)
+}
+
+// 单独的进程目录让 Windows 在装入 WGL 时选择 Mesa。普通进程继续使用系统驱动。
+pub(crate) const RETRY_SOFTWARE: i32 = 78;
+
+pub(crate) fn software_renderer(exe: &Path) -> Option<PathBuf> {
+    if exe.file_name()? != "xs-ui.exe" {
+        return None;
+    }
+    let dir = exe.with_file_name("software-gl");
+    ["xs-software.exe", "opengl32.dll", "libglapi.dll", "libgallium_wgl.dll"]
+        .iter()
+        .all(|file| dir.join(file).is_file())
+        .then(|| dir.join("xs-software.exe"))
+}
+
+pub(crate) fn software_command(binary: &Path) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.env_remove("GLUTIN_WGL_OPENGL_DLL")
+        .env("GALLIUM_DRIVER", "llvmpipe")
+        .env("LP_NUM_THREADS", "2")
+        .env("MESA_SHADER_CACHE_DISABLE", "true");
+    cmd
 }
 
 struct Renderer {
@@ -318,7 +347,11 @@ impl Renderer {
         queries: [String; 2],
     ) -> Result<Self> {
         let job = configure_job()?;
-        let mut command = Command::new(executable);
+        let mut command = if executable.file_name() == Some(OsStr::new("xs-software.exe")) {
+            software_command(executable)
+        } else {
+            Command::new(executable)
+        };
         command
             .arg("--desktop-render")
             .arg("--data-dir")
@@ -383,13 +416,14 @@ impl Renderer {
         }
     }
 
-    fn exit_state(&mut self) -> Option<bool> {
+    fn exit_state(&mut self) -> Option<(bool, bool)> {
         if let Ok(Some(status)) = self.child.try_wait() {
-            return Some(!status.success() && self.close_deadline.is_none());
+            let unexpected = !status.success() && self.close_deadline.is_none();
+            return Some((unexpected, unexpected && status.code() == Some(RETRY_SOFTWARE)));
         }
         self.close_deadline
             .filter(|limit| Instant::now() >= *limit)
-            .map(|_| false)
+            .map(|_| (false, false))
     }
 }
 
@@ -556,6 +590,7 @@ struct Host {
     font: Option<PathBuf>,
     autostart_name: String,
     renderer: Option<Renderer>,
+    software: Option<PathBuf>,
     last_reopen: Option<Instant>,
     queries: [String; 2],
     pending_view: Option<View>,
@@ -597,7 +632,7 @@ impl Host {
         } else {
             self.renderer = Some(Renderer::spawn(
                 self.hwnd,
-                &self.executable,
+                self.software.as_deref().unwrap_or(&self.executable),
                 &self.data_dir,
                 self.font.as_deref(),
                 view,
@@ -642,9 +677,15 @@ impl Host {
                 RendererMessage::CancelScan => cancel_scan = true,
             }
         }
-        if let Some(abnormal) = renderer.exit_state() {
+        if let Some((abnormal, needs_software)) = renderer.exit_state() {
             let view = renderer.view;
             self.renderer = None;
+            if needs_software && self.software.is_none() {
+                self.software = Some(software_renderer(&self.executable)
+                    .context("兼容显示组件缺失，请重新安装寻枢")?);
+                let view = self.pending_view.take().unwrap_or(view);
+                return self.show(view, None);
+            }
             if let Some(view) = self.pending_view.take() {
                 self.show(view, None)?;
             } else if allow_reopen(abnormal, &mut self.last_reopen, Instant::now()) {
@@ -1138,6 +1179,7 @@ pub fn run(
         font,
         autostart_name: format!("Xunshu.{profile}"),
         renderer: None,
+        software: None,
         last_reopen: None,
         queries,
         pending_view: None,

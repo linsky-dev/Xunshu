@@ -410,7 +410,7 @@ pub fn probe_model_health(ocr_enabled: bool, semantic_enabled: bool) -> (String,
     if !ocr_enabled && !semantic_enabled {
         return ("ok".to_owned(), None);
     }
-    let Some(resources_dir) = std::env::current_exe()
+    let Some(resources_dir) = xs_runtime::application_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("resources")))
     else {

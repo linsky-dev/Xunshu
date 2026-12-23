@@ -319,7 +319,7 @@ fn render_result(ui: &mut egui::Ui, task: Task, result: &Value) {
 
 pub(crate) fn run(dir: PathBuf, args: &[String]) -> Result<Value> {
     let cli =
-        std::env::current_exe()?.with_file_name(format!("xunshu{}", std::env::consts::EXE_SUFFIX));
+        xs_runtime::application_exe()?.with_file_name(format!("xunshu{}", std::env::consts::EXE_SUFFIX));
     xs_platform::validate_local_path(&cli, false).context("缺少本地命令行组件，请修复安装")?;
     let mut command = Command::new(cli);
     command

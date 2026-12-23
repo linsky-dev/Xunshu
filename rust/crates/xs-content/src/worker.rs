@@ -372,15 +372,19 @@ pub(crate) mod platform {
         if ok == 0 {
             return Err(io::Error::last_os_error().into());
         }
-        let mut child = command
-            .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
-            .spawn()?;
+        let flags = CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS;
+        // Win7 不支持嵌套 Job。解析器启动后先加入独立的限额 Job，再接受任何输入。
+        #[cfg(target_vendor = "win7")]
+        let flags = flags | windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB;
+        let mut child = command.creation_flags(flags).spawn()?;
         // 尽量开启 Windows EcoQoS 低功耗限流（旧版系统不支持时静默忽略，不影响功能）。
+        #[cfg(not(target_vendor = "win7"))]
         let throttling = PROCESS_POWER_THROTTLING_STATE {
             Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
             ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
             StateMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         };
+        #[cfg(not(target_vendor = "win7"))]
         unsafe {
             let _ = SetProcessInformation(
                 child.as_raw_handle(),

@@ -500,7 +500,7 @@ impl ContentReader {
                 .as_deref()
                 .context("正文库缺少语义向量，请重建")?;
             if self.model.is_none() {
-                let executable = semantic::adjacent_to(&std::env::current_exe()?);
+                let executable = semantic::adjacent_to(&xs_runtime::application_exe()?);
                 self.model = Some(semantic::ModelClient::start(
                     &executable,
                     &WorkerOptions::default(),

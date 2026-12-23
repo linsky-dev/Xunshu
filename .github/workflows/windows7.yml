@@ -10,6 +10,7 @@ jobs:
     env:
       TOOLCHAIN: nightly-2026-10-22
       TARGET: x86_64-win7-windows-gnu
+      CARGO_TARGET_X86_64_WIN7_WINDOWS_GNU_RUSTFLAGS: '--cfg windows_slim_errors'
       CARGO_PROFILE_RELEASE_LTO: 'false'
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
       CARGO_BUILD_JOBS: '4'
@@ -33,13 +34,18 @@ jobs:
           cargo +"$TOOLCHAIN" -V
       - name: 为 Win7 单独编译标准库、主程序和所有子进程
         run: |
+          curl --fail --location --silent --show-error https://static.crates.io/crates/arboard/arboard-3.7.0.crate -o arboard-3.7.0.crate
+          python3 scripts/prepare-win7.py
           cargo +"$TOOLCHAIN" build --locked --workspace --bins --release --target "$TARGET" -Zbuild-std=std,panic_abort
           mkdir -p ../win7-bin
           for name in xs-ui xunshu xs-install xs-content-worker xs-model-worker; do
             file="target/$TARGET/release/$name.exe"
             cp "$file" ../win7-bin/
             x86_64-w64-mingw32-objdump -p "$file" > "$RUNNER_TEMP/$name.imports"
-            grep -E 'DLL Name:|GetSystemTimePreciseAsFileTime|WaitOnAddress|SetThreadDescription' "$RUNNER_TEMP/$name.imports" || true
+            if grep -Ei 'DLL Name: (combase|bcryptprimitives|api-ms-win-core-|libgcc|libwinpthread)|GetSystemTimePreciseAsFileTime|WaitOnAddress|SetThreadDescription|SetProcessInformation|PathCchStripPrefix|RoOriginateErrorW' "$RUNNER_TEMP/$name.imports"; then
+              echo "::error::$name 仍引用不兼容接口"
+              exit 1
+            fi
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

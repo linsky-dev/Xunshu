@@ -57,7 +57,7 @@ fn cache_root_key(root: &Path) -> PathBuf {
 }
 
 fn installed_resources_dir() -> Result<PathBuf> {
-    let exe = std::env::current_exe()?;
+    let exe = xs_runtime::application_exe()?;
     Ok(exe.parent().context("无法定位程序目录")?.join("resources"))
 }
 

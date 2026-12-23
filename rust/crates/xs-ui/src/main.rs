@@ -580,11 +580,11 @@ impl Wizard {
             global_smart_excludes,
             content_mode,
             // 仅在全新配置的确认页预选，已保存的关闭选择继续生效。
-            ocr_enabled: settings.ocr_enabled
+            ocr_enabled: !cfg!(target_vendor = "win7") && (settings.ocr_enabled
                 || (settings.setup_state != SetupState::Completed
                     && settings.roots.is_empty()
                     && settings.content_roots.is_empty()
-                    && settings.content_mode.is_none()),
+                    && settings.content_mode.is_none())),
             custom_mode_active: false,
             focus_custom_path: false,
             error: None,
@@ -9420,7 +9420,9 @@ impl App {
                                             ContentScopeMode::Disabled,
                                             "关闭正文检索 — 仅索引并搜索文件名",
                                         );
-                                        if wizard.content_mode != ContentScopeMode::Disabled {
+                                        if cfg!(target_vendor = "win7") {
+                                            ui.small("Win7 兼容版支持可复制文字的办公文档，暂不支持扫描件 OCR 和语义检索。");
+                                        } else if wizard.content_mode != ContentScopeMode::Disabled {
                                             ui.add_space(6.0);
                                             ui.checkbox(
                                                 &mut wizard.ocr_enabled,
@@ -11637,6 +11639,20 @@ fn view_geometry(view: View) -> (&'static str, Vec2, Vec2) {
     }
 }
 
+#[cfg(windows)]
+#[derive(Debug)]
+struct GraphicsInitError(String);
+
+#[cfg(windows)]
+impl std::fmt::Display for GraphicsInitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "无法初始化图形显示：{}。请检查兼容显示组件是否完整。", self.0)
+    }
+}
+
+#[cfg(windows)]
+impl std::error::Error for GraphicsInitError {}
+
 fn run_renderer(mut args: Args) -> Result<()> {
     let queries = if args.mode == DesktopMode::Renderer {
         match desktop::receive(&mut std::io::stdin().lock())? {
@@ -11660,7 +11676,7 @@ fn run_renderer(mut args: Args) -> Result<()> {
         .map(read_requested_font)
         .transpose()?
         .or_else(|| {
-            let executable = std::env::current_exe().ok()?;
+            let executable = xs_runtime::application_exe().ok()?;
             let bundled = executable
                 .parent()?
                 .join("resources/fonts/NotoSansSC-Regular.otf");
@@ -11693,12 +11709,18 @@ fn run_renderer(mut args: Args) -> Result<()> {
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "寻枢",
         options,
         Box::new(move |cc| Ok(Box::new(App::new(cc, args, queries, font)))),
-    )
-    .map_err(|e| anyhow::anyhow!("无法显示寻枢原生窗口：{e}"))
+    );
+    result.map_err(|e| {
+        #[cfg(windows)]
+        if matches!(&e, eframe::Error::Glutin(_) | eframe::Error::NoGlutinConfigs(..) | eframe::Error::OpenGL(_)) {
+            return GraphicsInitError(e.to_string()).into();
+        }
+        anyhow::anyhow!("无法显示寻枢原生窗口：{e}")
+    })
 }
 
 fn main() -> Result<()> {
@@ -11733,6 +11755,24 @@ fn main() -> Result<()> {
         "当前平台不支持寻枢托盘常驻模式，请直接打开窗口"
     );
     let result = run_renderer(args);
+    #[cfg(windows)]
+    if let Err(error) = &result {
+        // 新进程重建事件循环，避免同线程第二次创建 winit 事件循环失败。
+        // 托盘保留查询和工作进程，独立窗口则原样传递启动参数。软件进程不再递归重试。
+        if error.is::<GraphicsInitError>() {
+            if let Some(binary) = desktop::windows::software_renderer(&std::env::current_exe()?) {
+                if mode == DesktopMode::Renderer {
+                    std::process::exit(desktop::windows::RETRY_SOFTWARE);
+                }
+                let status = desktop::windows::software_command(&binary)
+                    .args(std::env::args_os().skip(1))
+                    .status()
+                    .context("无法启动兼容显示组件")?;
+                ensure!(status.success(), "兼容显示组件启动失败，请检查安装是否完整");
+                return Ok(());
+            }
+        }
+    }
     if mode == DesktopMode::Renderer {
         if let Err(error) = &result {
             let mut message = format!("{error:#}");

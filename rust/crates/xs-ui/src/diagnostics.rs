@@ -189,7 +189,7 @@ impl Pane {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let result = (|| -> anyhow::Result<(ComplianceReport, String)> {
-                let exe = std::env::current_exe()?;
+                let exe = xs_runtime::application_exe()?;
                 let exe_dir = exe
                     .parent()
                     .ok_or_else(|| anyhow::anyhow!("无法定位程序所在目录"))?;
@@ -344,7 +344,7 @@ impl Pane {
                     if ui.button("注册右键菜单").clicked() {
                         self.integration_error = None;
                         self.integration_notice = None;
-                        match std::env::current_exe()
+                        match xs_runtime::application_exe()
                             .map_err(|e| anyhow::anyhow!("无法定位寻枢程序路径：{e}"))
                             .and_then(|exe| {
                                 xs_platform::register_explorer_context_menu(&exe)

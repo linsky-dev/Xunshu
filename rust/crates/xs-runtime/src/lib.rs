@@ -5,6 +5,21 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// 兼容渲染进程单独放在子目录，只有它加载随包提供的 OpenGL。
+/// 模型、字体、工作进程、右键菜单仍从安装根目录取用。
+pub fn application_exe() -> std::io::Result<std::path::PathBuf> {
+    let exe = std::env::current_exe()?;
+    #[cfg(windows)]
+    if exe.file_name() == Some(std::ffi::OsStr::new("xs-software.exe")) {
+        if let Some(dir) = exe.parent() {
+            if dir.file_name() == Some(std::ffi::OsStr::new("software-gl")) {
+                return Ok(dir.with_file_name("xs-ui.exe"));
+            }
+        }
+    }
+    Ok(exe)
+}
+
 /// Linux x86_64（含兆芯/海光）内核审计架构标识。
 pub const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
 /// Linux aarch64（飞腾/鲲鹏 ARM64）内核审计架构标识。

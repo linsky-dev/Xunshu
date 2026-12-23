@@ -20,7 +20,11 @@ pub struct VolumeCapability {
 
 #[cfg(windows)]
 fn known_folder(name: &str) -> Option<PathBuf> {
-    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    // Win7 没有 combase.dll，旧版和现代系统均由 Ole32 提供此接口。
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(ptr: *const std::ffi::c_void);
+    }
     use windows_sys::Win32::UI::Shell::{
         FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, SHGetKnownFolderPath,
         KF_FLAG_DONT_VERIFY,

@@ -584,11 +584,13 @@ mod imp {
     }
 
     pub(super) fn apply_background_eco_qos() -> bool {
+        #[cfg(not(target_vendor = "win7"))]
         let state = PROCESS_POWER_THROTTLING_STATE {
             Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
             ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
             StateMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         };
+        #[cfg(not(target_vendor = "win7"))]
         let eco_ok = unsafe {
             SetProcessInformation(
                 GetCurrentProcess(),
@@ -597,6 +599,9 @@ mod imp {
                 size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
             ) != 0
         };
+        // Win7 仅支持后台线程优先级，禁止静态引用 Win8 才提供的接口。
+        #[cfg(target_vendor = "win7")]
+        let eco_ok = false;
         let bg_ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) }
             != 0
             || std::io::Error::last_os_error().raw_os_error()

@@ -59,7 +59,7 @@ const DIFF_INS_INK: Color32 = Color32::from_rgb(16, 118, 62);
 
 fn sibling(name: &str) -> Result<PathBuf> {
     let path =
-        std::env::current_exe()?.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        xs_runtime::application_exe()?.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     xs_platform::validate_local_path(&path, false).context("正文组件未找到，请修复安装")?;
     Ok(path)
 }
@@ -679,8 +679,8 @@ impl Form {
         let mut settings = base.clone();
         settings.set_content_mode(self.content_mode);
         let enabled = settings.content_enabled;
-        settings.ocr_enabled = enabled && self.ocr;
-        settings.semantic_enabled = enabled && self.semantic;
+        settings.ocr_enabled = !cfg!(target_vendor = "win7") && enabled && self.ocr;
+        settings.semantic_enabled = !cfg!(target_vendor = "win7") && enabled && self.semantic;
         match self.content_mode {
             ContentScopeMode::FollowName => {
                 settings.sync_content_from_roots();
@@ -2235,7 +2235,9 @@ impl Pane {
                             );
                         }
                     }
-                    if form.content_mode != ContentScopeMode::Disabled {
+                    if cfg!(target_vendor = "win7") {
+                        ui.label("Win7 兼容版未提供 OCR 和语义检索，支持常规办公文档正文。");
+                    } else if form.content_mode != ContentScopeMode::Disabled {
                         let models_ready = self.models_ready == Some(true);
                         ui.horizontal_wrapped(|ui| {
                             ui.add_enabled(

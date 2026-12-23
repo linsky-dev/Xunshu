@@ -3178,7 +3178,7 @@ fn pdfium_candidate_paths() -> Vec<PathBuf> {
         "libpdfium.so"
     };
     let mut paths = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = xs_runtime::application_exe() {
         if let Some(dir) = exe.parent() {
             paths.push(dir.join(lib_name));
             paths.push(dir.join("resources").join(lib_name));
