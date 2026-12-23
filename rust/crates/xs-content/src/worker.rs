@@ -373,9 +373,31 @@ pub(crate) mod platform {
             return Err(io::Error::last_os_error().into());
         }
         let flags = CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS;
-        // Win7 不支持嵌套 Job。解析器启动后先加入独立的限额 Job，再接受任何输入。
+        // 只有 Win7 桌面宿主明确允许时才为解析器申请独立的限额 Job。
+        // 普通 CLI 和受上级 Job 管理的运行器使用原有创建方式，不能无条件请求脱离。
         #[cfg(target_vendor = "win7")]
-        let flags = flags | windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB;
+        let flags = {
+            use windows_sys::Win32::System::JobObjects::{
+                QueryInformationJobObject, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+            };
+            let mut parent = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            let queried = unsafe {
+                QueryInformationJobObject(
+                    ptr::null_mut(),
+                    JobObjectExtendedLimitInformation,
+                    ptr::from_mut(&mut parent).cast(),
+                    std::mem::size_of_val(&parent) as u32,
+                    ptr::null_mut(),
+                )
+            };
+            if queried != 0
+                && parent.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_BREAKAWAY_OK != 0
+            {
+                flags | windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB
+            } else {
+                flags
+            }
+        };
         let mut child = command.creation_flags(flags).spawn()?;
         // 尽量开启 Windows EcoQoS 低功耗限流（旧版系统不支持时静默忽略，不影响功能）。
         #[cfg(not(target_vendor = "win7"))]
