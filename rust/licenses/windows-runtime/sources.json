@@ -1,0 +1,200 @@
+{
+  "created_utc": "2026-11-08T06:08:20.139255+00:00",
+  "release": "Xunshu Rust M1 0.18.0-alpha.1",
+  "scope": "Notices for the MinGW/GCC target runtime and headers used by the Windows GNU cross-build; complete package notices are retained conservatively. No compiler or toolchain executable is shipped here.",
+  "package_verification": "Debian InRelease signatures, Packages index SHA256, and archive hashes were verified during toolchain preparation; archive hashes were rechecked when making this notice bundle.",
+  "packages": [
+    {
+      "package": "gcc-mingw-w64-base",
+      "version": "14.2.0-19+27+b1",
+      "url": "https://deb.debian.org/debian/pool/main/g/gcc-mingw-w64/gcc-mingw-w64-base_14.2.0-19+27+b1_amd64.deb",
+      "bytes": 194268,
+      "sha256": "8d2c64b886ab4a435a78ddc4cd3b510f149b65fbd6be8472e8f460627562718a",
+      "reused_cache": false,
+      "control": {
+        "Package": "gcc-mingw-w64-base",
+        "Version": "14.2.0-19+27+b1",
+        "Source": "gcc-mingw-w64 (27)"
+      }
+    },
+    {
+      "package": "gcc-mingw-w64-x86-64-posix",
+      "version": "14.2.0-19+27+b1",
+      "url": "https://deb.debian.org/debian/pool/main/g/gcc-mingw-w64/gcc-mingw-w64-x86-64-posix_14.2.0-19+27+b1_amd64.deb",
+      "bytes": 37567656,
+      "sha256": "e32d24cfd1482394f16d9a84c1d0a9f5aa08ee826a79acc383c70cc8c23c4fe5",
+      "reused_cache": true,
+      "control": {
+        "Package": "gcc-mingw-w64-x86-64-posix",
+        "Version": "14.2.0-19+27+b1",
+        "Source": "gcc-mingw-w64 (27)"
+      }
+    },
+    {
+      "package": "gcc-mingw-w64-x86-64-posix-runtime",
+      "version": "14.2.0-19+27+b1",
+      "url": "https://deb.debian.org/debian/pool/main/g/gcc-mingw-w64/gcc-mingw-w64-x86-64-posix-runtime_14.2.0-19+27+b1_amd64.deb",
+      "bytes": 13037152,
+      "sha256": "c898d96177574a8a7238564a1e799d8ddfed5a3d2ea005510305f9ad466a6f59",
+      "reused_cache": true,
+      "control": {
+        "Package": "gcc-mingw-w64-x86-64-posix-runtime",
+        "Version": "14.2.0-19+27+b1",
+        "Source": "gcc-mingw-w64 (27)"
+      }
+    },
+    {
+      "package": "mingw-w64-common",
+      "version": "12.0.0-5",
+      "url": "https://deb.debian.org/debian/pool/main/m/mingw-w64/mingw-w64-common_12.0.0-5_all.deb",
+      "bytes": 5792084,
+      "sha256": "97dce5d0d8aff1cade4786ad4ef5078345477a598829afcac2e7f2fbc5399990",
+      "reused_cache": true,
+      "control": {
+        "Package": "mingw-w64-common",
+        "Version": "12.0.0-5",
+        "Source": "mingw-w64"
+      }
+    },
+    {
+      "package": "mingw-w64-x86-64-dev",
+      "version": "12.0.0-5",
+      "url": "https://deb.debian.org/debian/pool/main/m/mingw-w64/mingw-w64-x86-64-dev_12.0.0-5_all.deb",
+      "bytes": 4871860,
+      "sha256": "0bf89cf7454cccb49cd2a46a6f7b33896f6ae3a1a2fe33e02c40be6155bbb385",
+      "reused_cache": true,
+      "control": {
+        "Package": "mingw-w64-x86-64-dev",
+        "Version": "12.0.0-5",
+        "Source": "mingw-w64"
+      }
+    }
+  ],
+  "doc_symlinks": {
+    "usr/share/doc/gcc-mingw-w64-x86-64-posix": "gcc-mingw-w64-base",
+    "usr/share/doc/gcc-mingw-w64-x86-64-posix-runtime": "gcc-mingw-w64-base"
+  },
+  "files": [
+    {
+      "file": "gcc-mingw-w64-base-copyright.txt",
+      "source": "usr/share/doc/gcc-mingw-w64-base/copyright",
+      "source_package": "gcc-mingw-w64-base",
+      "source_version": "14.2.0-19+27+b1",
+      "copy": "verbatim full file",
+      "bytes": 75729,
+      "sha256": "f891d7e0c56f503a92c7258d540b3d8215852d8387cbca8f1f07c6f4b6e67da6"
+    },
+    {
+      "file": "mingw-w64-common-copyright.txt",
+      "source": "usr/share/doc/mingw-w64-common/copyright",
+      "source_package": "mingw-w64-common",
+      "source_version": "12.0.0-5",
+      "copy": "verbatim full file",
+      "bytes": 41584,
+      "sha256": "50e5bb66d222c7d4692c2d13670ddcd3664779358e389a026b69a0e0e18e7be5"
+    },
+    {
+      "file": "mingw-w64-x86-64-dev-copyright.txt",
+      "source": "usr/share/doc/mingw-w64-x86-64-dev/copyright",
+      "source_package": "mingw-w64-x86-64-dev",
+      "source_version": "12.0.0-5",
+      "copy": "verbatim full file",
+      "bytes": 41584,
+      "sha256": "50e5bb66d222c7d4692c2d13670ddcd3664779358e389a026b69a0e0e18e7be5"
+    },
+    {
+      "file": "GCC-Runtime-Library-Exception-3.1.txt",
+      "source": "gcc-mingw-w64-base-copyright.txt",
+      "copy": "complete verbatim exception section",
+      "source_byte_range": [
+        10992,
+        14316
+      ],
+      "bytes": 3324,
+      "sha256": "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74"
+    },
+    {
+      "file": "common-licenses/Artistic.txt",
+      "source": "/usr/share/common-licenses/Artistic",
+      "resolved_source": "/usr/share/common-licenses/Artistic",
+      "source_package": "preinstalled common-licenses files in managed Debian image; package database metadata unavailable",
+      "copy": "verbatim full file, dereferenced if source was a symlink",
+      "bytes": 6111,
+      "sha256": "b7fd9b73ea99602016a326e0b62e6646060d18febdd065ceca8bb482208c3d88"
+    },
+    {
+      "file": "common-licenses/GFDL-1.2.txt",
+      "source": "/usr/share/common-licenses/GFDL-1.2",
+      "resolved_source": "/usr/share/common-licenses/GFDL-1.2",
+      "source_package": "preinstalled common-licenses files in managed Debian image; package database metadata unavailable",
+      "copy": "verbatim full file, dereferenced if source was a symlink",
+      "bytes": 20394,
+      "sha256": "2652c22ba086f92e55ae4a9f9c890ad4766ffd7814a73d318e22a597edf857a4"
+    },
+    {
+      "file": "common-licenses/GPL.txt",
+      "source": "/usr/share/common-licenses/GPL",
+      "resolved_source": "/usr/share/common-licenses/GPL-3",
+      "source_package": "preinstalled common-licenses files in managed Debian image; package database metadata unavailable",
+      "copy": "verbatim full file, dereferenced if source was a symlink",
+      "bytes": 35149,
+      "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+    },
+    {
+      "file": "common-licenses/GPL-2.txt",
+      "source": "/usr/share/common-licenses/GPL-2",
+      "resolved_source": "/usr/share/common-licenses/GPL-2",
+      "source_package": "preinstalled common-licenses files in managed Debian image; package database metadata unavailable",
+      "copy": "verbatim full file, dereferenced if source was a symlink",
+      "bytes": 17984,
+      "sha256": "edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6"
+    },
+    {
+      "file": "common-licenses/GPL-3.txt",
+      "source": "/usr/share/common-licenses/GPL-3",
+      "resolved_source": "/usr/share/common-licenses/GPL-3",
+      "source_package": "preinstalled common-licenses files in managed Debian image; package database metadata unavailable",
+      "copy": "verbatim full file, dereferenced if source was a symlink",
+      "bytes": 35149,
+      "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+    },
+    {
+      "file": "common-licenses/LGPL.txt",
+      "source": "/usr/share/common-licenses/LGPL",
+      "resolved_source": "/usr/share/common-licenses/LGPL-3",
+      "source_package": "preinstalled common-licenses files in managed Debian image; package database metadata unavailable",
+      "copy": "verbatim full file, dereferenced if source was a symlink",
+      "bytes": 7652,
+      "sha256": "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118"
+    },
+    {
+      "file": "common-licenses/LGPL-2.txt",
+      "source": "/usr/share/common-licenses/LGPL-2",
+      "resolved_source": "/usr/share/common-licenses/LGPL-2",
+      "source_package": "preinstalled common-licenses files in managed Debian image; package database metadata unavailable",
+      "copy": "verbatim full file, dereferenced if source was a symlink",
+      "bytes": 25270,
+      "sha256": "cc535c21133c895b56b374c8a1dc1eb948d99003ed2b47372069456b62f42b24"
+    },
+    {
+      "file": "common-licenses/LGPL-2.1.txt",
+      "source": "/usr/share/common-licenses/LGPL-2.1",
+      "resolved_source": "/usr/share/common-licenses/LGPL-2.1",
+      "source_package": "preinstalled common-licenses files in managed Debian image; package database metadata unavailable",
+      "copy": "verbatim full file, dereferenced if source was a symlink",
+      "bytes": 26419,
+      "sha256": "20e50fe7aae3e56378ebf0417d9de904f55a0e61e4df315333e632a4d3555d95"
+    },
+    {
+      "file": "common-licenses/LGPL-3.txt",
+      "source": "/usr/share/common-licenses/LGPL-3",
+      "resolved_source": "/usr/share/common-licenses/LGPL-3",
+      "source_package": "preinstalled common-licenses files in managed Debian image; package database metadata unavailable",
+      "copy": "verbatim full file, dereferenced if source was a symlink",
+      "bytes": 7652,
+      "sha256": "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118"
+    }
+  ],
+  "binary_evidence": "../../evidence/windows-binaries.json",
+  "legal_assurance": false
+}

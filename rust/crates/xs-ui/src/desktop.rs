@@ -42,9 +42,8 @@ pub enum RendererMessage {
     Failure(String),
     View(View),
     Query { view: View, query: String },
-    Hidden(usize),
     Closing,
-    StartScan { root: Option<std::path::PathBuf> },
+    StartScan,
     CancelScan,
 }
 

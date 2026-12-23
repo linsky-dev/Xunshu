@@ -1,5 +1,5 @@
 use crate::{
-    Expr, Field, Leaf, MAX_DEPTH, MAX_PHONETIC_CHARS, MAX_QUERY_BYTES, MAX_REGEX_BYTES,
+    DupeMode, Expr, Field, Leaf, MAX_DEPTH, MAX_PHONETIC_CHARS, MAX_QUERY_BYTES, MAX_REGEX_BYTES,
     MAX_REGEX_COUNT, MAX_TOKENS, Pattern, QueryError, canonical_separators, fold, predicates,
 };
 use regex::RegexBuilder;
@@ -61,7 +61,12 @@ impl Default for Context {
     }
 }
 
-pub(crate) fn parse(text: &str, now: i64, local_dates: bool) -> Result<Expr, QueryError> {
+pub(crate) struct ParsedQuery {
+    pub expr: Expr,
+    pub dupe_mode: Option<DupeMode>,
+}
+
+pub(crate) fn parse(text: &str, now: i64, local_dates: bool) -> Result<ParsedQuery, QueryError> {
     if text.len() > MAX_QUERY_BYTES {
         return Err(QueryError::new(
             0,
@@ -73,7 +78,10 @@ pub(crate) fn parse(text: &str, now: i64, local_dates: bool) -> Result<Expr, Que
     }
     let tokens = lex(text)?;
     if tokens.is_empty() {
-        return Ok(Expr::All);
+        return Ok(ParsedQuery {
+            expr: Expr::All,
+            dupe_mode: None,
+        });
     }
     let mut parser = Parser {
         tokens,
@@ -82,12 +90,16 @@ pub(crate) fn parse(text: &str, now: i64, local_dates: bool) -> Result<Expr, Que
         end: text.len(),
         now,
         local_dates,
+        dupe_mode: None,
     };
     let expr = parser.parse_and(Context::default(), 0)?;
     if let Some(token) = parser.peek() {
         return Err(QueryError::new(token.offset(), "多余的结束分组或运算符"));
     }
-    Ok(expr)
+    Ok(ParsedQuery {
+        expr,
+        dupe_mode: parser.dupe_mode,
+    })
 }
 
 fn lex(text: &str) -> Result<Vec<Token>, QueryError> {
@@ -249,6 +261,7 @@ struct Parser {
     regex_count: usize,
     now: i64,
     local_dates: bool,
+    dupe_mode: Option<DupeMode>,
 }
 
 impl Parser {
@@ -299,11 +312,14 @@ impl Parser {
 
     fn parse_unary(&mut self, context: Context, depth: usize) -> Result<Expr, QueryError> {
         self.check_depth(depth)?;
-        if matches!(self.peek(), Some(Token::Not(_))) {
+        if let Some(Token::Not(offset)) = self.peek().cloned() {
             self.at += 1;
-            return self
-                .parse_unary(context, depth + 1)
-                .map(|part| Expr::Not(Box::new(part)));
+            let before = self.dupe_mode;
+            let part = self.parse_unary(context, depth + 1)?;
+            if self.dupe_mode != before {
+                return Err(QueryError::new(offset, "dupe: 查重指令不能被取反"));
+            }
+            return Ok(Expr::Not(Box::new(part)));
         }
         self.parse_atom(context, depth)
     }
@@ -387,11 +403,12 @@ impl Parser {
                     leading_quoted: first_quote_at == Some(0),
                     first_quote_at,
                 };
-                constraints.push(Expr::Not(Box::new(self.parse_word(
-                    inner,
-                    context,
-                    depth + modifiers + 1,
-                )?)));
+                let before = self.dupe_mode;
+                let part = self.parse_word(inner, context, depth + modifiers + 1)?;
+                if self.dupe_mode != before {
+                    return Err(QueryError::new(word.offset, "dupe: 查重指令不能被取反"));
+                }
+                constraints.push(Expr::Not(Box::new(part)));
                 return Ok(Expr::and(constraints));
             }
             let Some((prefix, suffix)) = rest.split_once(':') else {
@@ -538,6 +555,25 @@ impl Parser {
                         case_sensitive: context.case_sensitive,
                         recursive: key == "ancestor",
                     }));
+                    return Ok(Expr::and(constraints));
+                }
+                "dupe" => {
+                    self.require_plain(context, word.offset)?;
+                    if context.explicit_field {
+                        return Err(QueryError::new(
+                            word.offset,
+                            "dupe: 不支持与其他字段修饰符组合",
+                        ));
+                    }
+                    let mode = parse_dupe_mode(suffix, word.offset)?;
+                    if self.dupe_mode.is_some_and(|existing| existing != mode) {
+                        return Err(QueryError::new(
+                            word.offset,
+                            "同一查询中不能同时指定多种冲突的 dupe: 查重模式",
+                        ));
+                    }
+                    self.dupe_mode = Some(mode);
+                    constraints.push(Expr::All);
                     return Ok(Expr::and(constraints));
                 }
                 "parent-name" | "ancestor-name" => {
@@ -770,23 +806,48 @@ impl Parser {
                     required_literal,
                 }
             }
-            Mode::Text => {
-                let needle = if context.case_sensitive {
+            Mode::Text => Pattern::Literal {
+                needle: if context.case_sensitive {
                     value.into_owned()
                 } else {
                     fold(&value)
-                };
-                let finder = Box::new(memchr::memmem::Finder::new(needle.as_bytes()).into_owned());
-                Pattern::Literal {
-                    needle,
-                    finder,
-                    case_sensitive: context.case_sensitive,
-                }
-            }
+                },
+                case_sensitive: context.case_sensitive,
+            },
         };
         Ok(Expr::Leaf(Leaf::Text {
             field: context.field,
             pattern,
         }))
+    }
+}
+
+fn parse_dupe_mode(suffix: &str, offset: usize) -> Result<DupeMode, QueryError> {
+    if suffix.is_empty() {
+        return Err(QueryError::new(
+            offset,
+            "dupe: 需要指定查重模式（name、size、sha256 或 size;sha256）",
+        ));
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for raw in suffix.split(';') {
+        let token = raw.trim().to_ascii_lowercase();
+        if token.is_empty() {
+            return Err(QueryError::new(
+                offset,
+                "dupe: 仅支持 name、size、sha256 或 size;sha256",
+            ));
+        }
+        parts.push(token);
+    }
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    match refs.as_slice() {
+        ["name"] => Ok(DupeMode::Name),
+        ["size"] => Ok(DupeMode::Size),
+        ["sha256"] | ["size", "sha256"] | ["sha256", "size"] => Ok(DupeMode::SizeAndSha256),
+        _ => Err(QueryError::new(
+            offset,
+            "dupe: 仅支持 name、size、sha256 或 size;sha256",
+        )),
     }
 }

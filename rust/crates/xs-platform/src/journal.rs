@@ -1,8 +1,12 @@
 //! 授权本地卷的只读 NTFS / ReFS 原生变更日志采集。
 
 use crate::local::{io_error, normalize_path};
-use crate::settings::same_path;
-use crate::{FileRevision, NativeCheckpoint, PlatformError, Result, Settings, SpeedMode};
+use crate::settings::{is_smart_excluded, is_within, same_path, scope_for};
+use crate::{
+    FileRevision, NativeCheckpoint, PlatformError, Result, ScanError, ScanProgress, ScanReport,
+    Scope, Settings, SpeedMode,
+};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -14,6 +18,7 @@ use std::os::windows::{
 };
 use std::path::{Component, Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Foundation::{
     ERROR_HANDLE_EOF, ERROR_JOURNAL_DELETE_IN_PROGRESS, ERROR_JOURNAL_ENTRY_DELETED,
     ERROR_JOURNAL_NOT_ACTIVE, HANDLE, INVALID_HANDLE_VALUE,
@@ -66,6 +71,331 @@ pub struct NativeJournalChanges {
     pub requires_rebuild: bool,
 }
 
+/// 多卷原生 USN 日志只读探测结果摘要。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeJournalInfo {
+    /// 规范化后的卷根路径（例如 `C:\`、`D:\`）。
+    pub root: String,
+    /// 文件系统类型（例如 `NTFS`、`ReFS`、`FAT32`）。
+    pub filesystem: String,
+    /// 该卷是否属于支持原生日志候选的本地固定 NTFS/ReFS 卷。
+    pub candidate: bool,
+    /// 成功读取 USN 日志时的唯一日志标识。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_id: Option<u64>,
+    /// 成功读取 USN 日志时的起始有效游标。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_usn: Option<i64>,
+    /// 成功读取 USN 日志时的下一待写入游标。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_usn: Option<i64>,
+    /// 锚定的卷 GUID 设备路径（仅只读打开成功时返回）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    /// 无法读取原生日志时的中文说明（权限不足、模式未启用或非固定 NTFS/ReFS 卷等）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// 批量读取 `settings.roots` 中所有完整盘符卷的原生 USN 日志状态（解除单卷限制）。
+///
+/// 单个卷权限受限或不支持原生日志时不会中断其余卷的状态探测，错误原因写入对应条目的 `error` 字段。
+pub fn read_multi_volume_status(settings: &Settings) -> Vec<VolumeJournalInfo> {
+    let Ok(normalized) = settings.normalized() else {
+        return Vec::new();
+    };
+    let mut seen_roots = BTreeSet::new();
+    let mut results = Vec::new();
+
+    for scope in &normalized.roots {
+        let root_path = Path::new(&scope.path);
+        if !is_volume_root(root_path) {
+            continue;
+        }
+        let key = scope.path.to_ascii_uppercase();
+        if !seen_roots.insert(key) {
+            continue;
+        }
+        let capability = crate::volume::windows_volume(scope.path.clone());
+        if !capability.native_journal_candidate {
+            results.push(VolumeJournalInfo {
+                root: scope.path.clone(),
+                filesystem: capability.filesystem,
+                candidate: false,
+                journal_id: None,
+                first_usn: None,
+                next_usn: None,
+                device_id: None,
+                error: Some(capability.reason),
+            });
+            continue;
+        }
+        if normalized.mode == SpeedMode::Standard {
+            results.push(VolumeJournalInfo {
+                root: scope.path.clone(),
+                filesystem: capability.filesystem,
+                candidate: true,
+                journal_id: None,
+                first_usn: None,
+                next_usn: None,
+                device_id: None,
+                error: Some("当前处于标准扫描模式，未启用原生卷日志探测".into()),
+            });
+            continue;
+        }
+        match NativeVolume::open_authorized_filtered(&normalized, root_path)
+            .and_then(|mut vol| Ok((vol.device_id().to_owned(), vol.journal_status()?)))
+        {
+            Ok((device_id, status)) => {
+                results.push(VolumeJournalInfo {
+                    root: scope.path.clone(),
+                    filesystem: capability.filesystem,
+                    candidate: true,
+                    journal_id: Some(status.id),
+                    first_usn: Some(status.first),
+                    next_usn: Some(status.next),
+                    device_id: Some(device_id),
+                    error: None,
+                });
+            }
+            Err(err) => {
+                results.push(VolumeJournalInfo {
+                    root: scope.path.clone(),
+                    filesystem: capability.filesystem,
+                    candidate: true,
+                    journal_id: None,
+                    first_usn: None,
+                    next_usn: None,
+                    device_id: None,
+                    error: Some(err.to_string()),
+                });
+            }
+        }
+    }
+
+    results
+}
+
+/// 针对单个已显式授权的本地固定 NTFS/ReFS 卷执行只读 MFT/USN 极速采集，
+/// 并在内存中套用 `Scope.extensions` 扩展名白名单、`Scope.smart_excludes` 智能排除
+/// 及 `excluded_paths` 硬排除规则（解除单卷与无过滤限制）。
+pub fn scan_authorized_volume_filtered(
+    settings: &Settings,
+    volume_root: &Path,
+    excluded_paths: &[PathBuf],
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(ScanProgress),
+) -> Result<ScanReport> {
+    let settings = settings.normalized()?;
+    let root = authorized_volume_root(&settings, volume_root)?;
+    let exclusions: Vec<PathBuf> = excluded_paths
+        .iter()
+        .map(|p| normalize_path(p))
+        .collect::<Result<_>>()?;
+
+    let mut report = ScanReport {
+        complete: true,
+        ..ScanReport::default()
+    };
+    let mut state = ScanProgress::default();
+    if cancel.load(Ordering::Acquire) {
+        report.cancelled = true;
+        report.complete = false;
+        progress(state);
+        return Ok(report);
+    }
+
+    let mut volume = NativeVolume::open_authorized_filtered(&settings, &root)?;
+    let start = volume.journal_status()?;
+    let mut page = volume.enumerate_page(0)?;
+
+    // 若卷根本身未被硬排除，则按匹配策略收录根目录项。
+    if !exclusions.iter().any(|ex| is_within(&root, ex)) {
+        if let Some(root_scope) = scope_for(&settings.roots, &root) {
+            if let Some(entry) = crate::scanner::inspect_entry_under_scope(root_scope, &root)? {
+                report.entries.push(entry);
+                state.visited += 1;
+                state.indexed = report.entries.len() as u64;
+                state.current_path = root.to_str().map(str::to_owned);
+                progress(state.clone());
+            }
+        }
+    }
+
+    while let Some(batch) = page {
+        for record in batch.records {
+            if cancel.load(Ordering::Acquire) {
+                report.cancelled = true;
+                report.complete = false;
+                break;
+            }
+            if record.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                report.skipped_links += 1;
+                continue;
+            }
+            let paths = match volume.record_paths(&record) {
+                Ok(paths) => paths,
+                Err(PlatformError::Io { source, .. })
+                    if source.kind() == io::ErrorKind::NotFound =>
+                {
+                    // 文件在 MFT 枚举与句柄核验间隙被删除，交由后续日志一致性检查统一处理。
+                    continue;
+                }
+                Err(error) => {
+                    record_scan_error(&mut report, &root, error);
+                    break;
+                }
+            };
+            if paths.is_empty() {
+                report.skipped_excluded += 1;
+                continue;
+            }
+            let is_dir = (record.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            for path in paths {
+                if same_path(&path, &root) {
+                    continue;
+                }
+                // 内存中高速套用硬排除、最长匹配 Scope、smart_excludes 与 extensions 白名单。
+                if !allows_filtered_volume_path(&settings.roots, &exclusions, &path, is_dir) {
+                    report.skipped_excluded += 1;
+                    continue;
+                }
+                let Some(policy) = scope_for(&settings.roots, &path) else {
+                    report.skipped_excluded += 1;
+                    continue;
+                };
+                match crate::scanner::inspect_entry_under_scope(policy, &path) {
+                    Ok(Some(entry))
+                        if entry
+                            .revision
+                            .is_some_and(|revision| revision.identity.object == record.object) =>
+                    {
+                        report.entries.push(entry);
+                    }
+                    Ok(None) => {
+                        report.skipped_excluded += 1;
+                    }
+                    Err(PlatformError::InvalidPath(message))
+                        if message.starts_with("Reparse point refused") =>
+                    {
+                        report.skipped_links += 1;
+                    }
+                    Ok(_) => {
+                        record_scan_error(
+                            &mut report,
+                            &path,
+                            PlatformError::InvalidPath("原生目录记录与当前文件对象不一致".into()),
+                        );
+                        break;
+                    }
+                    Err(error) => {
+                        record_scan_error(&mut report, &path, error);
+                        break;
+                    }
+                }
+                state.visited += 1;
+                state.indexed = report.entries.len() as u64;
+                state.errors = report.errors.len() as u64;
+                state.skipped_links = report.skipped_links;
+                state.current_path = path.to_str().map(str::to_owned);
+                progress(state.clone());
+            }
+            if !report.errors.is_empty() {
+                break;
+            }
+        }
+        if report.cancelled || !report.errors.is_empty() {
+            break;
+        }
+        page = match volume.enumerate_page(batch.next) {
+            Ok(next_page) => next_page,
+            Err(error) => {
+                record_scan_error(&mut report, &root, error);
+                break;
+            }
+        };
+    }
+
+    if !report.cancelled && report.errors.is_empty() {
+        match volume.journal_status() {
+            Ok(finish) if finish == start => {
+                report.native_checkpoint = Some(NativeCheckpoint {
+                    volume_id: volume.device_id().to_owned(),
+                    journal_id: finish.id,
+                    cursor: finish.next,
+                });
+            }
+            Ok(_) => {
+                record_scan_error(
+                    &mut report,
+                    &root,
+                    PlatformError::InvalidPath("原生日志在扫描期间发生变化，需要重新校准".into()),
+                );
+            }
+            Err(error) => {
+                record_scan_error(&mut report, &root, error);
+            }
+        }
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        report.cancelled = true;
+    }
+    report.complete &= !report.cancelled && report.errors.is_empty();
+    if !report.complete {
+        report.native_checkpoint = None;
+    }
+    report.entries.sort_by(|a, b| a.path.cmp(&b.path));
+    state.indexed = report.entries.len() as u64;
+    state.errors = report.errors.len() as u64;
+    state.skipped_links = report.skipped_links;
+    state.current_path = None;
+    progress(state);
+    Ok(report)
+}
+
+fn record_scan_error(report: &mut ScanReport, path: &Path, error: PlatformError) {
+    let kind = match &error {
+        PlatformError::Io { source, .. } => format!("{:?}", source.kind()),
+        PlatformError::InvalidPath(_) => "local_boundary".into(),
+        _ => "scan_error".into(),
+    };
+    report.errors.push(ScanError {
+        path: path.to_string_lossy().into_owned(),
+        kind,
+        message: error.to_string(),
+    });
+    report.complete = false;
+}
+
+/// 纯内存过滤判定：按硬排除、最长前缀 `Scope`、智能排除（`smart_excludes`）与扩展名白名单
+/// （`extensions`）决定 MFT 路径是否应纳入最终索引。
+pub(crate) fn allows_filtered_volume_path(
+    scopes: &[Scope],
+    hard_exclusions: &[PathBuf],
+    path: &Path,
+    is_dir: bool,
+) -> bool {
+    if hard_exclusions.iter().any(|ex| is_within(path, ex)) {
+        return false;
+    }
+    let Some(policy) = scope_for(scopes, path) else {
+        return false;
+    };
+    if is_smart_excluded(policy, path) {
+        return false;
+    }
+    policy.accepts(path, is_dir)
+}
+
+fn is_volume_root(path: &Path) -> bool {
+    let mut components = path.components();
+    matches!(components.next(), Some(Component::Prefix(_)))
+        && matches!(components.next(), Some(Component::RootDir))
+        && components.next().is_none()
+}
+
 /// 从已提交游标有界获取变更路径。调用方重新核对路径并原子提交新游标。
 /// 缺口、目录拓扑、硬链接拓扑或不完整批次保留原游标并要求重建。
 pub fn read_scoped_journal_changes(
@@ -98,6 +428,17 @@ impl NativeVolume {
     /// 完整卷根、无类型过滤且关闭智能排除。子目录范围应使用目录监听。
     pub fn open(settings: &Settings, root: &Path) -> Result<Self> {
         let root = authorized_root(settings, root)?;
+        Self::open_validated_root(settings, root)
+    }
+
+    /// 打开用户显式授权的完整固定卷用于多卷/内存过滤极速模式：
+    /// 放宽单卷限制，允许保留 `smart_excludes` 与 `extensions` 白名单，由调用方在内存中过滤。
+    pub(crate) fn open_authorized_filtered(settings: &Settings, root: &Path) -> Result<Self> {
+        let root = authorized_volume_root(settings, root)?;
+        Self::open_validated_root(settings, root)
+    }
+
+    fn open_validated_root(settings: &Settings, root: PathBuf) -> Result<Self> {
         let volume = crate::volume::windows_volume(root.to_str().expect("已验证 UTF-8").into());
         if !volume.native_journal_candidate {
             return Err(PlatformError::UnsupportedMode(
@@ -529,11 +870,7 @@ fn internal_ntfs_path(root: &Path, path: &Path) -> bool {
 
 fn authorized_root(settings: &Settings, root: &Path) -> Result<PathBuf> {
     let root = normalize_path(root)?;
-    let mut components = root.components();
-    if !matches!(components.next(), Some(Component::Prefix(_)))
-        || !matches!(components.next(), Some(Component::RootDir))
-        || components.next().is_some()
-    {
+    if !is_volume_root(&root) {
         return Err(PlatformError::InvalidPath(
             "原生采集只接受已授权的完整盘符根".into(),
         ));
@@ -545,6 +882,29 @@ fn authorized_root(settings: &Settings, root: &Path) -> Result<PathBuf> {
                 && !scope.smart_excludes
                 && scope.extensions.is_none()
         })
+    {
+        return Err(PlatformError::UnsupportedMode(
+            "需要显式授权读取所选整个卷的元数据".into(),
+        ));
+    }
+    Ok(root)
+}
+
+/// 校验多卷/内存过滤模式下的授权卷根：允许 `smart_excludes` 和 `extensions` 白名单，
+/// 但仍严格要求显式授权的完整盘符根及非 `Standard` 加速模式。
+fn authorized_volume_root(settings: &Settings, root: &Path) -> Result<PathBuf> {
+    let root = normalize_path(root)?;
+    if !is_volume_root(&root) {
+        return Err(PlatformError::InvalidPath(
+            "原生采集只接受已授权的完整盘符根".into(),
+        ));
+    }
+    let settings = settings.normalized()?;
+    if settings.mode == SpeedMode::Standard
+        || !settings
+            .roots
+            .iter()
+            .any(|scope| same_path(Path::new(&scope.path), &root))
     {
         return Err(PlatformError::UnsupportedMode(
             "需要显式授权读取所选整个卷的元数据".into(),
@@ -684,5 +1044,93 @@ mod tests {
             ..settings
         };
         assert!(authorized_root(&settings, Path::new(r"d:\")).is_ok());
+    }
+
+    #[test]
+    fn filtered_volume_authorization_supports_multi_volume_extensions_and_smart_excludes() {
+        let mut scope_c = crate::Scope::new(r"C:\");
+        scope_c.extensions = Some(vec!["pdf".into(), "docx".into()]);
+        scope_c.smart_excludes = true;
+
+        let mut scope_d = crate::Scope::new(r"D:\");
+        scope_d.extensions = Some(vec!["rs".into(), "md".into()]);
+        scope_d.smart_excludes = true;
+
+        let mut deep_override = crate::Scope::new(r"D:\node_modules\explicit");
+        deep_override.extensions = Some(vec!["txt".into()]);
+        deep_override.smart_excludes = false;
+
+        let settings = Settings {
+            mode: SpeedMode::FastService,
+            roots: vec![scope_c, scope_d, deep_override],
+            ..Settings::default()
+        };
+        let normalized = settings.normalized().unwrap();
+
+        assert!(authorized_volume_root(&normalized, Path::new(r"C:\")).is_ok());
+        assert!(authorized_volume_root(&normalized, Path::new(r"d:\")).is_ok());
+        assert!(authorized_volume_root(&normalized, Path::new(r"E:\")).is_err());
+        assert!(authorized_volume_root(&normalized, Path::new(r"D:\sub")).is_err());
+
+        let hard_exclusions = vec![PathBuf::from(r"D:\XunshuData")];
+        // 扩展名白名单与智能排除过滤验证。
+        assert!(allows_filtered_volume_path(
+            &normalized.roots,
+            &hard_exclusions,
+            Path::new(r"D:\project\main.rs"),
+            false
+        ));
+        assert!(!allows_filtered_volume_path(
+            &normalized.roots,
+            &hard_exclusions,
+            Path::new(r"D:\project\binary.exe"),
+            false
+        ));
+        assert!(!allows_filtered_volume_path(
+            &normalized.roots,
+            &hard_exclusions,
+            Path::new(r"D:\project\node_modules\pkg\lib.rs"),
+            false
+        ));
+        assert!(!allows_filtered_volume_path(
+            &normalized.roots,
+            &hard_exclusions,
+            Path::new(r"D:\project\.git\HEAD.rs"),
+            false
+        ));
+        // 硬排除目录优先拦截。
+        assert!(!allows_filtered_volume_path(
+            &normalized.roots,
+            &hard_exclusions,
+            Path::new(r"D:\XunshuData\index.rs"),
+            false
+        ));
+        // 显式深层子 Scope 可覆盖父卷规则。
+        assert!(allows_filtered_volume_path(
+            &normalized.roots,
+            &hard_exclusions,
+            Path::new(r"D:\node_modules\explicit\readme.txt"),
+            false
+        ));
+        assert!(!allows_filtered_volume_path(
+            &normalized.roots,
+            &hard_exclusions,
+            Path::new(r"D:\node_modules\explicit\main.rs"),
+            false
+        ));
+    }
+
+    #[test]
+    fn read_multi_volume_status_returns_entries_for_each_authorized_volume_root() {
+        let mut settings = Settings::default();
+        settings.roots.push(crate::Scope::new(r"C:\"));
+        settings.roots.push(crate::Scope::new(r"D:\"));
+        settings.roots.push(crate::Scope::new(r"D:\NotAVolumeRoot"));
+        let statuses = read_multi_volume_status(&settings);
+        assert_eq!(statuses.len(), 2);
+        assert!(statuses.iter().any(|s| s.root.eq_ignore_ascii_case(r"C:\")));
+        assert!(statuses.iter().any(|s| s.root.eq_ignore_ascii_case(r"D:\")));
+        // Standard 模式下不尝试提权打开卷，但如实返回候选状态与原因说明。
+        assert!(statuses.iter().all(|s| s.error.is_some()));
     }
 }

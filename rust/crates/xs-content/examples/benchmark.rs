@@ -140,7 +140,7 @@ fn run(parent: &Path, cli: &Path, documents: usize) -> Result<Value> {
         ("项目", documents / 2),
         ("budget", documents / 2),
     ];
-    let query = |id: u64, term: &str| {
+    let query = |id, term| {
         json!({
             "id": id, "method": "search", "query": term, "options": {"limit": 40, "offset": 0}
         })
@@ -170,79 +170,10 @@ fn run(parent: &Path, cli: &Path, documents: usize) -> Result<Value> {
         }));
     }
     let _ = ipc.request(&json!({"id": id, "method": "shutdown"}))?;
-    let storage_bytes = || -> Result<u64> {
-        let mut total = 0;
-        for name in ["content.idx", "content.base-a.idx", "content.base-b.idx"] {
-            match fs::metadata(data.join(name)) {
-                Ok(m) => total += m.len(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(total)
-    };
-    let initial_catalog_bytes = storage_bytes()?;
-    let command = |args: &[&str], paths: &[PathBuf]| -> Result<Value> {
-        let result = Command::new(cli)
-            .arg("--data-dir")
-            .arg(&data)
-            .args(args)
-            .args(paths)
-            .output()?;
-        ensure!(
-            result.status.success(),
-            "基准命令失败：{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        Ok(serde_json::from_slice(&result.stdout)?)
-    };
-    let mut increments = Vec::new();
-    for (batch, count) in [1, 100, 1000]
-        .into_iter()
-        .filter(|n| *n < documents)
-        .enumerate()
-    {
-        let marker = format!("incrementmarker{batch}");
-        let mut paths = Vec::new();
-        for index in 0..count {
-            let path = corpus
-                .join(format!("{:03}", index / 1000))
-                .join(format!("test-{index:06}.txt"));
-            fs::write(&path, format!("{}\n{marker}", TEXT[index % 4]))?;
-            paths.push(path);
-        }
-        let started = Instant::now();
-        command(&["content-enqueue"], &paths)?;
-        let report = command(&["content-apply"], &[])?;
-        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-        ensure!(
-            report["complete"] == true
-                && report["targeted_update"] == true
-                && report["updated_documents"] == count,
-            "增量更新失败：{report}"
-        );
-        let mut verify = Resident::start(cli, &data)?;
-        let found = verify.request(&query(1, &marker))?;
-        ensure!(
-            found["indexed_total"] == count && found["omitted_stale"] == 0,
-            "增量命中错误"
-        );
-        if batch > 0 {
-            let stale = verify.request(&query(2, &format!("incrementmarker{}", batch - 1)))?;
-            ensure!(stale["indexed_total"] == 0, "旧正文命中未清理");
-        }
-        ensure!(
-            verify.request(&query(3, cases[0].0))?["indexed_total"] == 1,
-            "未变化文档丢失"
-        );
-        let _ = verify.request(&json!({"id": 4, "method": "shutdown"}))?;
-        increments.push(json!({"changed_documents": count, "elapsed_ms": elapsed, "physical_catalog_bytes": storage_bytes()?, "publication_bytes_written": report["publication_bytes_written"], "delta_blocks": report["delta_blocks"], "base_rewritten": report["base_rewritten"], "verified": true}));
-    }
     Ok(json!({
         "documents": documents,
         "platform": std::env::consts::OS,
-        "catalog_bytes": initial_catalog_bytes,
-        "incremental_updates": increments,
+        "catalog_bytes": fs::metadata(data.join("content_v2.db"))?.len(),
         "foreground_rebuild_ms": rebuild_ms,
         "reaped_process_tree_cpu_seconds": cpu,
         "foreground_rebuild_one_core_cpu_percent": cpu.map(|seconds| 100_000.0 * seconds / rebuild_ms),

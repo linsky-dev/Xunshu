@@ -1,9 +1,9 @@
 use crate::QueryError;
-use chrono::{DateTime, Datelike, Local, LocalResult, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, LocalResult, NaiveDate, TimeZone, Utc};
 use std::cmp::Ordering;
 
 /// 寻枢内置分类只比较扩展名，路径和文件内容都不参与分类。
-pub fn category_extensions(key: &str) -> Option<&'static [&'static str]> {
+pub(crate) fn category_extensions(key: &str) -> Option<&'static [&'static str]> {
     match key {
         "audio" => Some(&[
             "aac", "aiff", "alac", "ape", "flac", "m4a", "mid", "mp3", "ogg", "opus", "wav", "wma",
@@ -227,7 +227,7 @@ impl DatePredicate {
         let error = || {
             QueryError::new(
                 offset,
-                "日期无效；使用 YYYY、YYYY-MM、YYYY-MM-DD、ISO UTC 时间、today/yesterday、utc: 或明确区间",
+                "日期无效，请使用年月日、ISO 时间、today、yesterday 或日期区间",
             )
         };
         let (value, local_dates) = match value.strip_prefix("utc:") {
@@ -279,9 +279,9 @@ impl DatePredicate {
 
 fn period(text: &str, now: i64, local_dates: bool) -> Option<Period> {
     if local_dates {
-        period_with_timezone(text, now, Some(&Local))
+        period_with_timezone(text, now, Some(&FixedOffset::east_opt(8 * 3600)?))
     } else {
-        period_with_timezone::<Local>(text, now, None)
+        period_with_timezone::<FixedOffset>(text, now, None)
     }
 }
 
@@ -372,7 +372,7 @@ fn period_with_timezone<Tz: TimeZone>(
             end: start.checked_add(1)?,
         });
     }
-    // Accept an explicitly UTC timestamp or an unambiguous UTC civil time.
+    // 无后缀时间与日历查询共用同一时区。带 Z 和显式 utc: 保留绝对时刻含义。
     if text.len() == 20 && text.ends_with('Z') || text.len() == 19 {
         if text.as_bytes().get(10) != Some(&b'T') {
             return None;
@@ -388,9 +388,15 @@ fn period_with_timezone<Tz: TimeZone>(
         if hour > 23 || minute > 59 || second > 59 {
             return None;
         }
-        let start = days_from_civil(date.0, date.1, date.2)?
-            .checked_mul(86400)?
-            .checked_add(hour * 3600 + minute * 60 + second)?;
+        let start = if let Some(zone) = timezone.filter(|_| !text.ends_with('Z')) {
+            let local = NaiveDate::from_ymd_opt(date.0 as i32, date.1 as u32, date.2 as u32)?
+                .and_hms_opt(hour as u32, minute as u32, second as u32)?;
+            zone.from_local_datetime(&local).single()?.timestamp()
+        } else {
+            days_from_civil(date.0, date.1, date.2)?
+                .checked_mul(86400)?
+                .checked_add(hour * 3600 + minute * 60 + second)?
+        };
         return Some(Period {
             start,
             end: start.checked_add(1)?,
@@ -566,6 +572,29 @@ mod tests {
             autumn.start,
             days_from_civil(2026, 11, 1).unwrap() * 86400 + 4 * 3600
         );
+    }
+
+    #[test]
+    fn production_calendar_and_clock_cross_midnight_together() {
+        let boundary = days_from_civil(2026, 12, 31).unwrap() * 86400 + 16 * 3600;
+        for text in [
+            "today",
+            "thismonth",
+            "thisyear",
+            "2027-01-01",
+            "2027-01",
+            "2027",
+            "2027-01-01T00:00:00",
+            "2026-12-31T16:00:00Z",
+        ] {
+            assert_eq!(
+                period(text, boundary, true).unwrap().start,
+                boundary,
+                "{text}"
+            );
+        }
+        assert_eq!(period("yesterday", boundary, true).unwrap().end, boundary);
+        assert_eq!(period("today", boundary - 1, true).unwrap().end, boundary);
     }
 
     #[test]

@@ -2736,19 +2736,6 @@
       ]
     },
     {
-      "name": "glutin-winit",
-      "version": "0.5.0",
-      "license_declared": "MIT",
-      "repository": "https://github.com/rust-windowing/glutin",
-      "registry_checksum": "85edca7075f8fc728f28cb8fbb111a96c3b89e930574369e3e9c27eb75d3788f",
-      "notices": [
-        {
-          "file": "glutin-winit-0.5.0/LICENSE",
-          "sha256": "d35629aec828ca86834f76e4c813bd6a6f0dda9005da898b0f49021f8042c5bd"
-        }
-      ]
-    },
-    {
       "name": "glutin_egl_sys",
       "version": "0.7.1",
       "license_declared": "Apache-2.0",

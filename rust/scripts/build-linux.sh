@@ -181,10 +181,9 @@ Start:
 Or pass --data-dir /absolute/local/new-data-directory to either program.
 Use a separate new directory; do not point this version at the old schema4 store.
 Startup does not scan a disk. Save explicit roots before choosing a scan.
-This Linux build includes filename search, native UI and lexical content search.
-OCR/semantic require separately prepared, verified model resources. Windows-only
-MFT/USN and desktop integration are not certified by this Linux build.
-See the current QA report for exact validation scope.
+Current desktop operation uses standard directory scanning and filename search.
+MFT/USN, system service, global double-Ctrl, tray/autostart, content/OCR/semantic
+search are not implemented in this Rust version.
 
 ELF ABI inspection of the copied binaries:
 $report

@@ -2,8 +2,10 @@
 use crate::index::{Index, JournalCheckpoint, Manifest, Storage};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
-pub(crate) const MAX_PARTS: usize = 8;
+// 后台按段构建大盘索引，不为拼成单段再次将全盘解压进内存。
+pub(crate) const MAX_PARTS: usize = 128;
 pub(crate) const MAX_DELETED: usize = 250_000;
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -26,18 +28,49 @@ pub(crate) struct CatalogFile {
 
 pub(crate) struct Catalog {
     starts: Vec<u32>,
-    parts: Vec<Index>,
+    parts: Vec<Arc<Index>>,
     deleted: Vec<u32>,
     physical_count: u32,
 }
 
 impl Catalog {
+    /// 将单个不可变 `.xsi` 快照包装为单段只读视图，复用进程内 `Arc<Index>` 弱引用缓存，
+    /// 不复制清单、不延长映射生命周期，且与原单段快照保持一致的查询语义。
+    pub(crate) fn single(part: Arc<Index>) -> Result<Index> {
+        ensure!(part.catalog.is_none(), "单段包装不能嵌套分段目录");
+        let physical_count = u32::try_from(part.len()).context("segment IDs exhausted")?;
+        Ok(Index {
+            storage: Storage::Owned(Vec::new()),
+            payload_start: 0,
+            manifest: Manifest {
+                generation: part.generation(),
+                count: physical_count,
+                scope_token: part.scope_token().to_owned(),
+                partial_coverage: !part.coverage_complete(),
+                journal: part.journal_checkpoint().cloned(),
+                ..Default::default()
+            },
+            parent_depths: Vec::new(),
+            record_width: 0,
+            catalog: Some(Self {
+                starts: vec![0],
+                parts: vec![part],
+                deleted: Vec::new(),
+                physical_count,
+            }),
+        })
+    }
+
+    pub(crate) fn single_part(&self) -> Option<&Index> {
+        (self.parts.len() == 1 && self.deleted.is_empty()).then(|| self.parts[0].as_ref())
+    }
+
     pub(crate) fn assemble(
         generation: u64,
         scope_token: String,
         partial_coverage: bool,
         journal: Option<JournalCheckpoint>,
-        parts: Vec<Index>,
+        parts: Vec<Arc<Index>>,
         deleted: Vec<u32>,
     ) -> Result<Index> {
         ensure!(
@@ -103,20 +136,26 @@ impl Catalog {
     }
 
     pub(crate) fn storage_bytes(&self) -> usize {
-        self.parts.iter().map(Index::storage_bytes).sum::<usize>()
+        self.parts
+            .iter()
+            .map(|part| part.storage_bytes())
+            .sum::<usize>()
             + self.deleted.len() * std::mem::size_of::<u32>()
     }
 
     pub(crate) fn is_mapped(&self) -> bool {
-        self.parts.iter().all(Index::is_mapped)
+        self.parts.iter().all(|part| part.is_mapped())
     }
 
     pub(crate) fn has_local_records(&self) -> bool {
         // 空范围禁止包含任何本地段，即使坏目录声称已遮蔽其中所有记录。
-        self.parts.iter().any(Index::has_local_records)
+        self.parts.iter().any(|part| part.has_local_records())
     }
 
     pub(crate) fn logical_id(&self, physical: u32) -> Option<u32> {
+        if self.deleted.is_empty() {
+            return Some(physical);
+        }
         self.deleted
             .binary_search(&physical)
             .err()
@@ -128,6 +167,9 @@ impl Catalog {
     }
 
     pub(crate) fn physical_id(&self, logical: u32) -> u32 {
+        if self.deleted.is_empty() {
+            return logical;
+        }
         let mut low = logical;
         let mut high = (logical + self.deleted.len() as u32).min(self.physical_count - 1);
         while low < high {

@@ -13,6 +13,7 @@ use std::{
         Arc, Mutex,
     },
     thread,
+    time::Duration,
 };
 
 const MAX_REQUEST: usize = 64 * 1024;
@@ -141,7 +142,15 @@ pub fn serve(dir: &Path, mut input: impl BufRead, output: impl Write + Send) -> 
         let worker = scope.spawn(|| {
             let jobs = jobs;
             let mut reader = ContentReader::new(dir);
-            while let Ok(job) = jobs.recv() {
+            loop {
+                let job = match jobs.recv_timeout(Duration::from_secs(30)) {
+                    Ok(job) => job,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        reader.idle_evict(crate::search::DEFAULT_MODEL_IDLE);
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
                 let (id, result) = match job {
                     Work::Search {
                         id,
@@ -178,15 +187,22 @@ pub fn serve(dir: &Path, mut input: impl BufRead, output: impl Write + Send) -> 
                     }
                 };
                 match request {
-                    Request::Status { id } => response(
-                        &output,
-                        Some(id),
-                        Ok(json!({
-                            "protocol": 1,
-                            "transport": "inherited_stdio",
-                            "capabilities": ["lexical", "cancel", "release"]
-                        })),
-                    )?,
+                    Request::Status { id } => {
+                        let (generation, updated_at, meta_publish_pending) =
+                            crate::read_status_lightweight(dir);
+                        response(
+                            &output,
+                            Some(id),
+                            Ok(json!({
+                                "protocol": 1,
+                                "transport": "inherited_stdio",
+                                "capabilities": ["lexical", "cancel", "release"],
+                                "generation": generation,
+                                "updated_at": updated_at,
+                                "meta_publish_pending": meta_publish_pending
+                            })),
+                        )?
+                    }
                     Request::Search {
                         id,
                         query,

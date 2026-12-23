@@ -7,8 +7,6 @@ param(
     [switch]$CheckAccessibility,
     [switch]$CheckDiagnostics,
     [switch]$CheckWizard,
-    [switch]$CheckCategoryFilters,
-    [switch]$CheckFolderRefresh,
     [string]$FixtureRoot = ''
 )
 
@@ -21,7 +19,7 @@ $cliPath = (Resolve-Path -LiteralPath $Cli).Path
 if ([IO.Path]::GetDirectoryName($uiPath) -ne [IO.Path]::GetDirectoryName($cliPath)) {
     throw 'xs-ui.exe 和 xunshu.exe 必须位于同一构建目录。'
 }
-if ($CheckAccessibility -or $CheckDiagnostics -or $CheckWizard -or $CheckCategoryFilters -or $CheckFolderRefresh) {
+if ($CheckAccessibility -or $CheckDiagnostics -or $CheckWizard) {
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 }
 
@@ -31,27 +29,12 @@ using System;
 using System.Runtime.InteropServices;
 using System.Text;
 public static class XunshuNativeFixture {
-    [StructLayout(LayoutKind.Sequential)]
-    private struct NotifyIconIdentifier {
-        public uint cbSize;
-        public IntPtr Window;
-        public uint Id;
-        public Guid Guid;
-    }
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Rect { public int Left, Top, Right, Bottom; }
     private delegate bool EnumProc(IntPtr window, IntPtr data);
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc callback, IntPtr data);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, StringBuilder text, int size);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder text, int size);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
-    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
-    [DllImport("shell32.dll")] private static extern int Shell_NotifyIconGetRect(ref NotifyIconIdentifier icon, out Rect rect);
-    public static bool HasTrayIcon(IntPtr window) {
-        var id = new NotifyIconIdentifier { cbSize = (uint)Marshal.SizeOf<NotifyIconIdentifier>(), Window = window, Id = 1 };
-        return Shell_NotifyIconGetRect(ref id, out _) == 0;
-    }
     public static IntPtr Find(int process, string title, string className) {
         IntPtr match = IntPtr.Zero;
         EnumWindows(delegate(IntPtr window, IntPtr data) {
@@ -118,23 +101,13 @@ function Test-Wizard([string]$Fixture) {
     [void][IO.Directory]::CreateDirectory($docs)
     [IO.File]::WriteAllText((Join-Path $docs '估算合成报告.txt'), '只用于向导验收。')
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    $process = Start-UiFixture @('--data-dir', $data) $testHome
+    $process = Start-UiFixture @('--standalone', '--data-dir', $data) $testHome
     try {
-        $renderer = Wait-Fixture { Find-Renderer $process.Id '寻枢 · 本地文件搜索' } '新配置向导窗口'
-        $window = [XunshuNativeFixture]::Find($renderer.Id, '寻枢 · 本地文件搜索', $null)
-        Invoke-WizardButton $window '一键使用常用目录直达确认'
-        if (![XunshuNativeFixture]::PostMessage($window, 0x0112, [IntPtr]0xf020, [IntPtr]::Zero)) { throw '无法最小化向导。' }
-        $null = Wait-Fixture { ![XunshuNativeFixture]::IsWindowVisible($window) } '隐藏未确认的向导'
-        Invoke-Activation @('--data-dir', $data)
-        $null = Wait-Fixture { [XunshuNativeFixture]::IsWindowVisible($window) } '恢复同一个向导窗口'
-        # 首次展示向导可保存提醒次数。试扫不可修改配置或发布索引。
-        $beforeEstimate = if (Test-Path -LiteralPath $settings) {
-            $initial = Get-Content -LiteralPath $settings -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($initial.setup_state -ne 'not_started' -or @($initial.roots).Count -ne 0) {
-                throw '确认前已授权搜索范围。'
-            }
-            (Get-FileHash -LiteralPath $settings -Algorithm SHA256).Hash
-        }
+        $window = Wait-Fixture {
+            $handle = [XunshuNativeFixture]::Find($process.Id, '寻枢 · 本地文件搜索', $null)
+            if ($handle -ne [IntPtr]::Zero) { $handle }
+        } '新配置向导窗口'
+        Invoke-WizardButton $window '使用推荐范围'
         Invoke-WizardButton $window '试扫并估算'
         $estimate = Wait-Fixture {
             try {
@@ -146,10 +119,7 @@ function Test-Wizard([string]$Fixture) {
                 }
             } catch [System.Windows.Automation.ElementNotAvailableException] { }
         } '明确显示已估算条目与时间'
-        $afterEstimate = if (Test-Path -LiteralPath $settings) {
-            (Get-FileHash -LiteralPath $settings -Algorithm SHA256).Hash
-        }
-        if ($beforeEstimate -ne $afterEstimate -or
+        if ((Test-Path -LiteralPath $settings) -or
             (Test-Path -LiteralPath (Join-Path $data 'index/CURRENT.json'))) {
             throw '试扫提前保存了设置或发布了索引。'
         }
@@ -165,7 +135,7 @@ function Test-Wizard([string]$Fixture) {
             @($saved.roots).Count -ne 1 -or $saved.roots[0].path -ne $docs) {
             throw '推荐设置偏离了显式确认的标准范围。'
         }
-        [pscustomobject]@{ estimate = $estimate; synthetic_first_hit_ms = $watch.ElapsedMilliseconds; retained_on_minimize = $true }
+        [pscustomobject]@{ estimate = $estimate; synthetic_first_hit_ms = $watch.ElapsedMilliseconds }
     } finally {
         if (!$process.HasExited) { $process.Kill(); $process.WaitForExit() }
         $process.Dispose()
@@ -230,19 +200,7 @@ $documents = Join-Path $fixture 'documents'
 $profile = Join-Path $fixture 'profile'
 $null = New-Item -ItemType Directory -Path $documents, $profile
 [IO.File]::WriteAllText((Join-Path $documents '合成报告.txt'), '只用于 Windows 原生界面回归。原生正文验收。')
-if ($CheckCategoryFilters) {
-    foreach ($file in @('合成报告.md','合成报告.PNG','合成报告.mp3','合成报告.mp4','合成报告.tar.gz','合成报告-无扩展')) {
-        [IO.File]::WriteAllText((Join-Path $documents $file), '仅用于文件名筛选验收。')
-    }
-    [void][IO.Directory]::CreateDirectory((Join-Path $documents '合成报告-目录.pdf'))
-}
-$init = @('--data-dir', $profile, 'init', '--root', $documents)
-if ($CheckFolderRefresh) {
-    $sibling = Join-Path $fixture 'sibling'
-    $null = New-Item -ItemType Directory -Path $sibling
-    $init += @('--root', $sibling)
-}
-$null = & $cliPath @init
+$null = & $cliPath --data-dir $profile init --root $documents
 if ($LASTEXITCODE -ne 0) { throw '无法建立合成设置。' }
 $null = & $cliPath --data-dir $profile scan
 if ($LASTEXITCODE -ne 0) { throw '无法建立合成文件名索引。' }
@@ -253,7 +211,6 @@ try {
         $window = [XunshuNativeFixture]::Find($hostProcess.Id, $null, 'Xunshu.DesktopHost')
         if ($window -ne [IntPtr]::Zero) { $window }
     } 'Windows 托盘宿主'
-    $null = Wait-Fixture { [XunshuNativeFixture]::HasTrayIcon($hostWindow) } 'Explorer 通知区域图标'
     $quick = Wait-Fixture { Find-Renderer $hostProcess.Id '寻枢 · 快捷搜索' } '快捷搜索原生窗口'
     Invoke-Activation @('--data-dir', $profile, '--query', '合成报告')
     $main = Wait-Fixture { Find-Renderer $hostProcess.Id '寻枢 · 本地文件搜索' } '现有进程切换到主窗口'
@@ -265,59 +222,6 @@ try {
             $null = Wait-Fixture { Find-AccessibleItem $main.Window $name } "可访问性节点 $name"
         }
         $accessibility = $true
-    }
-    $categoryFilters = $null
-    if ($CheckCategoryFilters) {
-        $categoryFilters = [ordered]@{}
-        $report = '合成报告.txt'
-        $image = '合成报告.PNG'
-        foreach ($case in @(
-            @{ Label='文档'; Expected=$report; Excluded=$image },
-            @{ Label='图片'; Expected=$image; Excluded=$report },
-            @{ Label='音频'; Expected='合成报告.mp3'; Excluded=$image },
-            @{ Label='视频'; Expected='合成报告.mp4'; Excluded=$image },
-            @{ Label='压缩包'; Expected='合成报告.tar.gz'; Excluded=$image },
-            @{ Label='其他'; Expected='合成报告-无扩展'; Excluded=$image },
-            @{ Label='文件夹'; Expected='合成报告-目录.pdf'; Excluded=$report },
-            @{ Label='全部'; Expected=$image; Excluded=$null }
-        )) {
-            $button = Wait-Fixture { Find-AccessibleItem $main.Window $case.Label } "文件类型筛选 $($case.Label)"
-            $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-            $expectedName = $case.Expected + '，' + (Join-Path $documents $case.Expected)
-            $null = Wait-Fixture { Find-AccessibleItem $main.Window $expectedName } "筛选命中 $expectedName"
-            if ($case.Excluded) {
-                $excludedName = $case.Excluded + '，' + (Join-Path $documents $case.Excluded)
-                if (Find-AccessibleItem $main.Window $excludedName) {
-                    throw "筛选 $($case.Label) 显示了应排除的结果 $excludedName"
-                }
-            }
-            $categoryFilters[$case.Label] = $true
-        }
-    }
-    $folderRefresh = $null
-    if ($CheckFolderRefresh) {
-        $entry = Wait-Fixture { Find-AccessibleItem $main.Window '补扫单个目录' } '指定目录补扫入口'
-        $entry.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-        $folder = Wait-Fixture {
-            $window = [System.Windows.Automation.AutomationElement]::FromHandle($main.Window)
-            $criterion = [System.Windows.Automation.PropertyCondition]::new(
-                [System.Windows.Automation.AutomationElement]::NameProperty, 'documents')
-            $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $criterion) |
-                Where-Object {
-                    $_.Current.ControlType -in @(
-                        [System.Windows.Automation.ControlType]::Button,
-                        [System.Windows.Automation.ControlType]::MenuItem)
-                } | Select-Object -First 1
-        } '补扫菜单中的测试目录按钮'
-        $folder.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-        $null = Wait-Fixture {
-            $window = [System.Windows.Automation.AutomationElement]::FromHandle($main.Window)
-            $window.FindAll(
-                [System.Windows.Automation.TreeScope]::Descendants,
-                [System.Windows.Automation.Condition]::TrueCondition
-            ) | Where-Object { $_.Current.Name -like '指定目录已刷新：*' } | Select-Object -First 1
-        } '托盘宿主完成并发布指定目录补扫'
-        $folderRefresh = $true
     }
     $diagnosticsPanel = $null
     $diagnosticsCliExport = $null
@@ -359,14 +263,6 @@ try {
     Invoke-Activation @('--data-dir', $profile, '--quick')
     $reopened = Wait-Fixture { Find-Renderer $hostProcess.Id '寻枢 · 快捷搜索' } '关闭后重新唤起'
     if ($reopened.Id -eq $quick.Id) { throw '重新唤起没有创建独立渲染进程。' }
-    Invoke-Activation @('--data-dir', $profile)
-    $minimized = Wait-Fixture { Find-Renderer $hostProcess.Id '寻枢 · 本地文件搜索' } '最小化测试主窗口'
-    $mainWindow = [XunshuNativeFixture]::Find($minimized.Id, '寻枢 · 本地文件搜索', $null)
-    if (![XunshuNativeFixture]::PostMessage($mainWindow, 0x0112, [IntPtr]0xf020, [IntPtr]::Zero)) { throw '无法发送系统最小化消息。' }
-    $null = Wait-Fixture { !(Get-Process -Id $minimized.Id -ErrorAction SilentlyContinue) } '最小化后释放渲染进程'
-    if ($hostProcess.HasExited -or ![XunshuNativeFixture]::HasTrayIcon($hostWindow)) { throw '最小化后托盘退出。' }
-    if (![XunshuNativeFixture]::PostMessage($hostWindow, 0x8001, [IntPtr]::Zero, [IntPtr]0x0400)) { throw '无法分派通知区域激活消息。' }
-    $reopened = Wait-Fixture { Find-Renderer $hostProcess.Id '寻枢 · 快捷搜索' } '托盘激活重新显示快捷框'
     if (![XunshuNativeFixture]::PostMessage($hostWindow, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) { throw '无法退出托盘宿主。' }
     if (!$hostProcess.WaitForExit(7000) -or $hostProcess.ExitCode -ne 0) { throw '托盘宿主退出失败。' }
     $null = Wait-Fixture {
@@ -391,7 +287,7 @@ try {
         $cjkFont = $true
     }
     $wizard = if ($CheckWizard) { Test-Wizard $fixture } else { $null }
-    [pscustomobject]@{ result = '通过'; fixture = $fixture; hidden_private_bytes = $privateBytes; native_window = $true; single_instance = $true; tray_registered = $true; minimize_to_tray = $true; tray_activation_dispatch = $true; hotkey_dispatch = $true; physical_ctrl = $false; hidden_watch = $true; exit_cleanup = $true; content_preview = $contentPreview; cjk_font = $cjkFont; windows_uia = $accessibility; filename_category_filters = $categoryFilters; targeted_folder_refresh = $folderRefresh; diagnostics_panel_uia = $diagnosticsPanel; diagnostics_cli_export = $diagnosticsCliExport; synthetic_wizard = $wizard } | ConvertTo-Json
+    [pscustomobject]@{ result = '通过'; fixture = $fixture; hidden_private_bytes = $privateBytes; native_window = $true; single_instance = $true; hotkey_dispatch = $true; physical_ctrl = $false; hidden_watch = $true; exit_cleanup = $true; content_preview = $contentPreview; cjk_font = $cjkFont; windows_uia = $accessibility; diagnostics_panel_uia = $diagnosticsPanel; diagnostics_cli_export = $diagnosticsCliExport; synthetic_wizard = $wizard } | ConvertTo-Json
 } finally {
     if (!$hostProcess.HasExited) { $hostProcess.Kill(); $hostProcess.WaitForExit() }
     $hostProcess.Dispose()

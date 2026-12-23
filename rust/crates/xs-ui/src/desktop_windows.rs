@@ -6,14 +6,10 @@ use super::{
 use anyhow::{ensure, Context as _, Result};
 use std::{
     cell::{Cell, RefCell},
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     io::BufReader,
     mem::{size_of, size_of_val, zeroed},
-    os::windows::{
-        ffi::{OsStrExt, OsStringExt},
-        io::AsRawHandle,
-        process::CommandExt,
-    },
+    os::windows::{ffi::OsStrExt, io::AsRawHandle, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     ptr::{null, null_mut},
@@ -33,10 +29,7 @@ use windows_sys::Win32::{
         JobObjects::*,
         LibraryLoader::GetModuleHandleW,
         Registry::*,
-        Threading::{
-            CreateMutexW, OpenProcess, QueryFullProcessImageNameW, BELOW_NORMAL_PRIORITY_CLASS,
-            CREATE_NO_WINDOW, PROCESS_QUERY_LIMITED_INFORMATION,
-        },
+        Threading::{CreateMutexW, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW},
     },
     UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
@@ -53,6 +46,12 @@ const MENU_QUICK: i32 = 101;
 const MENU_MAIN: i32 = 102;
 const MENU_AUTOSTART: i32 = 103;
 const MENU_EXIT: i32 = 104;
+/// 后台 `xunshu watch` 有界匿名诊断日志文件名。
+const WATCH_DIAG_LOG_FILE: &str = "watch-diag.log";
+/// 后台 `xunshu watch` 轮转备份日志文件名。
+const WATCH_DIAG_BACKUP_FILE: &str = "watch-diag.log.1";
+/// 单个诊断日志启动轮转阈值（2 MiB），防止长期运行无限占盘。
+const WATCH_DIAG_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 enum Event {
     Show(View, Option<String>),
@@ -67,7 +66,6 @@ thread_local! {
     static HWND: Cell<HWND> = const { Cell::new(null_mut()) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     static DOUBLE_CTRL: RefCell<DoubleCtrl> = RefCell::new(DoubleCtrl::default());
-    static MINIMIZE_REQUESTED: Cell<bool> = const { Cell::new(false) };
 }
 
 fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
@@ -209,37 +207,40 @@ impl Drop for KeyboardHook {
     }
 }
 
-struct Tray {
-    window: HWND,
-    icon: HICON,
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../assets/xunshu-tray.png");
+
+/// 从内嵌原版寻枢托盘 PNG 图标创建系统托盘 HICON；失败时返回空指针以便调用方回退系统默认图标。
+fn load_tray_icon() -> HICON {
+    let cx = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    let cy = unsafe { GetSystemMetrics(SM_CYSMICON) }.max(16);
+    unsafe {
+        CreateIconFromResourceEx(
+            TRAY_ICON_PNG.as_ptr(),
+            TRAY_ICON_PNG.len() as u32,
+            1,
+            0x0003_0000,
+            cx,
+            cy,
+            LR_DEFAULTCOLOR,
+        )
+    }
 }
 
+struct Tray {
+    hwnd: HWND,
+    custom_icon: HICON,
+}
 impl Tray {
-    fn new(window: HWND) -> Self {
-        // 通知区域使用小尺寸 PNG，独立于包含多个分辨率的快捷方式 ICO。
-        const FILE: &[u8; include_bytes!("../../../assets/xunshu-tray.png").len()] =
-            include_bytes!("../../../assets/xunshu-tray.png");
-        #[repr(align(4))]
-        struct IconImage([u8; FILE.len()]);
-        static IMAGE: IconImage = IconImage(*FILE);
-        let icon = unsafe {
-            CreateIconFromResourceEx(
-                IMAGE.0.as_ptr(),
-                IMAGE.0.len() as u32,
-                1,
-                0x0003_0000,
-                GetSystemMetrics(SM_CXSMICON),
-                GetSystemMetrics(SM_CYSMICON),
-                LR_DEFAULTCOLOR,
-            )
-        };
-        Self { window, icon }
+    fn new(hwnd: HWND) -> Self {
+        Self {
+            hwnd,
+            custom_icon: load_tray_icon(),
+        }
     }
-
     fn data(&self) -> NOTIFYICONDATAW {
         let mut data: NOTIFYICONDATAW = unsafe { zeroed() };
         data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-        data.hWnd = self.window;
+        data.hWnd = self.hwnd;
         data.uID = 1;
         data
     }
@@ -247,10 +248,10 @@ impl Tray {
         let mut data = self.data();
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         data.uCallbackMessage = TRAY_MESSAGE;
-        data.hIcon = if self.icon.is_null() {
-            unsafe { LoadIconW(null_mut(), IDI_APPLICATION) }
+        data.hIcon = if !self.custom_icon.is_null() {
+            self.custom_icon
         } else {
-            self.icon
+            unsafe { LoadIconW(null_mut(), IDI_APPLICATION) }
         };
         let tip = wide("寻枢 · 双击 Ctrl 唤起快捷搜索");
         data.szTip[..tip.len()].copy_from_slice(&tip);
@@ -266,44 +267,14 @@ impl Tray {
 }
 impl Drop for Tray {
     fn drop(&mut self) {
-        unsafe { Shell_NotifyIconW(NIM_DELETE, &self.data()) };
-        if !self.icon.is_null() {
-            unsafe { DestroyIcon(self.icon) };
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &self.data());
+            if !self.custom_icon.is_null() {
+                DestroyIcon(self.custom_icon);
+                self.custom_icon = null_mut();
+            }
         }
     }
-}
-
-pub fn install_minimize_handler(hwnd: HWND) -> bool {
-    unsafe { SetWindowSubclass(hwnd, Some(renderer_window_proc), 1, 0) != 0 }
-}
-
-pub fn take_minimize_request() -> bool {
-    MINIMIZE_REQUESTED.with(|request| request.replace(false))
-}
-
-pub fn hide_renderer_window(hwnd: HWND) {
-    unsafe { ShowWindow(hwnd, SW_HIDE) };
-}
-
-unsafe extern "system" fn renderer_window_proc(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    subclass: usize,
-    _: usize,
-) -> LRESULT {
-    if message == WM_SYSCOMMAND && wparam & 0xfff0 == SC_MINIMIZE as usize {
-        // 复用窗口关闭事件，由渲染端区分最小化与用户主动关闭。
-        if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0 {
-            MINIMIZE_REQUESTED.with(|request| request.set(true));
-            return 0;
-        }
-    }
-    if message == WM_NCDESTROY {
-        unsafe { RemoveWindowSubclass(hwnd, Some(renderer_window_proc), subclass) };
-    }
-    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
 fn configure_job() -> Result<Handle> {
@@ -334,8 +305,6 @@ struct Renderer {
     commands: SyncSender<HostMessage>,
     updates: Receiver<RendererMessage>,
     view: View,
-    hidden_window: Option<HWND>,
-    reported_failure: bool,
     close_deadline: Option<Instant>,
 }
 
@@ -359,6 +328,11 @@ impl Renderer {
             .stderr(Stdio::null());
         if let Some(font) = font {
             command.arg("--font").arg(font);
+        }
+        if let Some(trace_file) = std::env::var_os("XS_TRACE_FILE") {
+            if !trace_file.is_empty() {
+                command.env("XS_TRACE_FILE", trace_file);
+            }
         }
         let mut child = command.spawn().context("无法启动寻枢界面")?;
         // 子进程先等待 Boot；分配到 Job 后才允许初始化窗口或启动工作。
@@ -398,8 +372,6 @@ impl Renderer {
             commands,
             updates,
             view,
-            hidden_window: None,
-            reported_failure: false,
             close_deadline: None,
         })
     }
@@ -410,6 +382,42 @@ impl Renderer {
             self.close_deadline = Some(Instant::now() + Duration::from_secs(3));
         }
     }
+
+    fn exit_state(&mut self) -> Option<bool> {
+        if let Ok(Some(status)) = self.child.try_wait() {
+            return Some(!status.success() && self.close_deadline.is_none());
+        }
+        self.close_deadline
+            .filter(|limit| Instant::now() >= *limit)
+            .map(|_| false)
+    }
+}
+
+// 只恢复异常结束的可见窗口。连续崩溃时停止自动重开，不影响原托盘和监听。
+fn allow_reopen(abnormal: bool, last: &mut Option<Instant>, now: Instant) -> bool {
+    if !abnormal || last.is_some_and(|at| now.duration_since(at) < Duration::from_secs(300)) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+#[test]
+fn only_reopen_a_crashed_renderer_once_during_cooldown() {
+    let now = Instant::now();
+    let mut last = None;
+    assert!(!allow_reopen(false, &mut last, now));
+    assert!(allow_reopen(true, &mut last, now));
+    assert!(!allow_reopen(
+        true,
+        &mut last,
+        now + Duration::from_secs(299)
+    ));
+    assert!(allow_reopen(
+        true,
+        &mut last,
+        now + Duration::from_secs(300)
+    ));
 }
 
 struct WatchProcess {
@@ -417,22 +425,84 @@ struct WatchProcess {
     job: Option<Handle>,
 }
 
+/// 打开 `{data_dir}/watch-diag.log` 供后台 `xunshu watch` 落盘匿名诊断事件。
+///
+/// 启动时若现有日志文件达到或超过 `max_bytes`（默认 2 MiB），先轮转保留 `.1` 备份再截断新建，
+/// 确保长期运行下日志磁盘占用严格有界；路径校验或 I/O 失败时静默返回 `None` 以便回退空设备。
+fn open_watch_diag_log_with_limit(data_dir: &Path, max_bytes: u64) -> Option<std::fs::File> {
+    xs_platform::create_local_dir_all(data_dir).ok()?;
+    let log_path = data_dir.join(WATCH_DIAG_LOG_FILE);
+    let backup_path = data_dir.join(WATCH_DIAG_BACKUP_FILE);
+    xs_platform::validate_local_path(&log_path, true).ok()?;
+    xs_platform::validate_local_path(&backup_path, true).ok()?;
+
+    if let Ok(meta) = std::fs::symlink_metadata(&log_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        if meta.len() >= max_bytes {
+            if let Ok(backup_meta) = std::fs::symlink_metadata(&backup_path) {
+                if backup_meta.file_type().is_symlink() {
+                    return None;
+                }
+                let _ = std::fs::remove_file(&backup_path);
+            }
+            if std::fs::rename(&log_path, &backup_path).is_err() {
+                // 若文件正被占锁无法重命名，则尝试原位截断以免无限膨胀。
+                return std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&log_path)
+                    .ok();
+            }
+        }
+    }
+
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .ok()
+}
+
+fn open_watch_diag_log(data_dir: &Path) -> Option<std::fs::File> {
+    open_watch_diag_log_with_limit(data_dir, WATCH_DIAG_MAX_BYTES)
+}
+
 impl WatchProcess {
-    fn start(executable: &Path, data_dir: &Path, subcommand: &str) -> Result<Self> {
+    fn start(executable: &Path, data_dir: &Path) -> Result<Self> {
         xs_platform::validate_local_path(executable, false)?;
         let job = configure_job()?;
-        let mut child = Command::new(executable)
+        let (stdout_cfg, stderr_cfg) = match open_watch_diag_log(data_dir) {
+            Some(file) => {
+                let stderr = file
+                    .try_clone()
+                    .map(Stdio::from)
+                    .unwrap_or_else(|_| Stdio::null());
+                (Stdio::from(file), stderr)
+            }
+            None => (Stdio::null(), Stdio::null()),
+        };
+        let mut command = Command::new(executable);
+        command
             .args([
                 OsStr::new("--data-dir"),
                 data_dir.as_os_str(),
-                OsStr::new(subcommand),
+                OsStr::new("watch"),
             ])
             .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("无法启动寻枢后台监听")?;
+            // 只为宿主启动的监听器建立退出管道。关写端通知其先保存已完成的尾批。
+            .env("XS_WATCH_PARENT_PIPE", "1")
+            .stdin(Stdio::piped())
+            .stdout(stdout_cfg)
+            .stderr(stderr_cfg);
+        if let Some(trace_file) = std::env::var_os("XS_TRACE_FILE") {
+            if !trace_file.is_empty() {
+                command.env("XS_TRACE_FILE", trace_file);
+            }
+        }
+        let mut child = command.spawn().context("无法启动寻枢后台监听")?;
         if unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle().cast()) } == 0 {
             let error = os_error("无法监管寻枢后台监听");
             let _ = child.kill();
@@ -448,7 +518,15 @@ impl WatchProcess {
 
 impl Drop for WatchProcess {
     fn drop(&mut self) {
-        // 停止监听后才允许手工重扫持有写入锁。
+        let requested = self.child.stdin.take().is_some();
+        let until = Instant::now() + Duration::from_secs(if requested { 5 } else { 0 });
+        while Instant::now() < until {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => thread::sleep(Duration::from_millis(40)),
+            }
+        }
+        // 超时仍由原有进程组兜底，最近一个已封存的断点不受影响。
         drop(self.job.take());
         let _ = self.child.wait();
     }
@@ -478,12 +556,12 @@ struct Host {
     font: Option<PathBuf>,
     autostart_name: String,
     renderer: Option<Renderer>,
+    last_reopen: Option<Instant>,
     queries: [String; 2],
     pending_view: Option<View>,
     watch: Option<WatchProcess>,
-    content_watch: Option<WatchProcess>,
-    content_check: Instant,
     watch_paused: bool,
+    scan_wait: Option<Instant>,
     watch_retry: Instant,
     scan: Option<ScanJob>,
     scan_finished: Option<Result<crate::ScanSummary, String>>,
@@ -511,16 +589,6 @@ impl Host {
                     .is_ok()
                 {
                     renderer.view = view;
-                    if let Some(window) = renderer.hidden_window.take() {
-                        let mut pid = 0;
-                        unsafe {
-                            GetWindowThreadProcessId(window, &mut pid);
-                            if pid == renderer.child.id() {
-                                // 被隐藏的窗口可能不处理重绘，先由宿主显式唤醒。
-                                ShowWindowAsync(window, SW_SHOW);
-                            }
-                        }
-                    }
                 } else {
                     self.pending_view = Some(view);
                     renderer.hide();
@@ -542,76 +610,56 @@ impl Host {
     fn update(&mut self) -> Result<()> {
         self.update_scan();
         self.update_watch();
-        self.update_content_watch();
+        if self
+            .scan_wait
+            .is_some_and(|deadline| self.watch.is_none() || Instant::now() >= deadline)
+        {
+            self.scan_wait = None;
+            self.watch = None;
+            self.start_scan();
+        }
         let Some(renderer) = &mut self.renderer else {
             return Ok(());
         };
         let mut ready = false;
-        let mut start_scan = None;
+        let mut start_scan = false;
         let mut cancel_scan = false;
         for update in renderer.updates.try_iter() {
             match update {
                 RendererMessage::Ready => ready = true,
-                RendererMessage::Failure(message) => {
-                    renderer.reported_failure = true;
-                    show_error(&message);
-                }
-
+                RendererMessage::Failure(message) => show_error(&message),
                 RendererMessage::View(view) => renderer.view = view,
                 RendererMessage::Query { view, mut query } => {
                     limit_query(&mut query);
                     self.queries[view.index()] = query;
                 }
-                RendererMessage::Hidden(window) => renderer.hidden_window = Some(window as HWND),
                 RendererMessage::Closing => {
                     renderer
                         .close_deadline
                         .get_or_insert(Instant::now() + Duration::from_secs(3));
                 }
-                RendererMessage::StartScan { root } => start_scan = Some(root),
+                RendererMessage::StartScan => start_scan = true,
                 RendererMessage::CancelScan => cancel_scan = true,
             }
         }
-        let exit = renderer
-            .child
-            .try_wait()
-            .context("无法读取寻枢界面的进程状态")?;
-        if let Some(status) = exit.filter(|status| !status.success()) {
-            crate::runtime_log::event(
-                crate::runtime_log::Event::RendererExit,
-                [u64::from(status.code().unwrap_or(-1) as u32), 0, 0],
-            );
-            // 进程可能在 DLL 加载阶段退出，尚未来得及建立窗口或回报错误。
-            if !renderer.reported_failure
-                && !renderer.updates.try_iter().any(|event| {
-                    if let RendererMessage::Failure(message) = event {
-                        show_error(&message);
-                        true
-                    } else {
-                        false
-                    }
-                })
-            {
-                show_error(&format!(
-                    "寻枢界面启动失败（退出码 0x{:08X}）。",
-                    status.code().unwrap_or(-1) as u32
-                ));
-            }
-        }
-        if exit.is_some()
-            || renderer
-                .close_deadline
-                .is_some_and(|limit| Instant::now() >= limit)
-        {
+        if let Some(abnormal) = renderer.exit_state() {
+            let view = renderer.view;
             self.renderer = None;
             if let Some(view) = self.pending_view.take() {
                 self.show(view, None)?;
+            } else if allow_reopen(abnormal, &mut self.last_reopen, Instant::now()) {
+                self.show(view, None)?;
+                return Ok(());
             }
         }
-        if let Some(root) = start_scan {
-            self.start_scan(root);
+        if start_scan {
+            self.start_scan();
         }
         if cancel_scan {
+            if self.scan_wait.take().is_some() {
+                self.watch_paused = false;
+                self.scan_finished = Some(Err("已取消重新扫描".to_owned()));
+            }
             if let Some(scan) = &self.scan {
                 scan.cancel.store(true, Ordering::Relaxed);
             }
@@ -643,20 +691,26 @@ impl Host {
         Ok(())
     }
 
-    fn start_scan(&mut self, root: Option<PathBuf>) {
+    fn start_scan(&mut self) {
         if self.scan.is_some() {
             return;
         }
         self.scan_finished = None;
-        self.watch = None;
         self.watch_paused = true;
+        // 宿主计时器异步等待监听器释放写锁，不阻塞托盘消息循环。
+        if let Some(watch) = self.watch.as_mut() {
+            drop(watch.child.stdin.take());
+            self.scan_wait
+                .get_or_insert_with(|| Instant::now() + Duration::from_secs(5));
+            return;
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
         let dir = self.data_dir.clone();
         let hwnd_address = self.hwnd as usize;
         let (tx, events) = mpsc::sync_channel(8);
         thread::spawn(move || {
-            let result = crate::run_scan(&dir, root.as_deref(), &worker_cancel, |progress| {
+            let result = crate::run_scan(&dir, &worker_cancel, |progress| {
                 let _ = tx.try_send(ScanEvent::Progress(progress));
                 unsafe { PostMessageW(hwnd_address as HWND, RENDERER_MESSAGE, 0, 0) };
             });
@@ -710,32 +764,12 @@ impl Host {
             return;
         }
         self.watch_retry = Instant::now() + Duration::from_secs(5);
-        if xs_core::operations::load_settings(&self.data_dir)
-            .is_ok_and(|settings| !settings.roots.is_empty())
-        {
-            let cli = self.executable.with_file_name("xunshu.exe");
-            self.watch = WatchProcess::start(&cli, &self.data_dir, "watch").ok();
-        }
-    }
-
-    fn update_content_watch(&mut self) {
-        if Instant::now() < self.content_check {
-            return;
-        }
-        self.content_check = Instant::now() + Duration::from_secs(5);
-        let enabled = xs_core::operations::load_settings(&self.data_dir).is_ok_and(|s| {
-            s.content_enabled && s.content_follows_roots && !s.content_roots.is_empty()
-        });
-        if !enabled {
-            self.content_watch = None;
-        } else if self.content_watch.as_mut().is_none_or(|process| {
-            !process
-                .child
-                .try_wait()
-                .is_ok_and(|status| status.is_none())
+        if xs_core::operations::load_settings(&self.data_dir).is_ok_and(|settings| {
+            !settings.roots.is_empty()
+                || (settings.content_enabled && !settings.content_roots.is_empty())
         }) {
             let cli = self.executable.with_file_name("xunshu.exe");
-            self.content_watch = WatchProcess::start(&cli, &self.data_dir, "content-watch").ok();
+            self.watch = WatchProcess::start(&cli, &self.data_dir).ok();
         }
     }
 
@@ -940,49 +974,7 @@ fn profile_id(data_dir: &Path) -> String {
     format!("寻枢.{hash:016x}")
 }
 
-fn release_directory(executable: &Path) -> Option<&Path> {
-    let release = executable.parent()?;
-    let versions = release.parent()?;
-    (executable
-        .file_name()?
-        .to_str()?
-        .eq_ignore_ascii_case("xs-ui.exe")
-        && release.file_name()?.to_str()?.starts_with("release-")
-        && versions
-            .file_name()?
-            .to_str()?
-            .eq_ignore_ascii_case("versions"))
-    .then_some(versions)
-}
-
-fn different_release_in_same_install(current: &Path, running: &Path) -> bool {
-    match (release_directory(current), release_directory(running)) {
-        (Some(current_versions), Some(running_versions)) => {
-            current_versions
-                .as_os_str()
-                .eq_ignore_ascii_case(running_versions.as_os_str())
-                && !current
-                    .as_os_str()
-                    .eq_ignore_ascii_case(running.as_os_str())
-        }
-        _ => false,
-    }
-}
-
-fn process_executable(process_id: u32) -> Option<PathBuf> {
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
-    if process.is_null() {
-        return None;
-    }
-    let process = Handle(process);
-    let mut buffer = vec![0u16; 32_768];
-    let mut len = buffer.len() as u32;
-    let read = unsafe { QueryFullProcessImageNameW(process.0, 0, buffer.as_mut_ptr(), &mut len) };
-    (read != 0).then(|| PathBuf::from(OsString::from_wide(&buffer[..len as usize])))
-}
-
 fn activate_existing(title: &[u16], view: View, query: String) -> Result<()> {
-    let current = std::env::current_exe().ok();
     let deadline = Instant::now() + Duration::from_secs(2);
     let class = wide(WINDOW_CLASS);
     let data = serde_json::to_vec(&HostMessage::Show {
@@ -999,14 +991,10 @@ fn activate_existing(title: &[u16], view: View, query: String) -> Result<()> {
         if !hwnd.is_null() {
             let mut response = 0;
             let mut process_id = 0;
-            unsafe { GetWindowThreadProcessId(hwnd, &mut process_id) };
-            if let (Some(current), Some(running)) = (&current, process_executable(process_id)) {
-                ensure!(
-                    !different_release_in_same_install(current, &running),
-                    "当前安装目录的另一版本仍在托盘运行。请在通知区域选择“退出寻枢”，再从桌面快捷方式启动。"
-                );
+            unsafe {
+                GetWindowThreadProcessId(hwnd, &mut process_id);
+                AllowSetForegroundWindow(process_id);
             }
-            unsafe { AllowSetForegroundWindow(process_id) };
             let sent = unsafe {
                 SendMessageTimeoutW(
                     hwnd,
@@ -1025,6 +1013,37 @@ fn activate_existing(title: &[u16], view: View, query: String) -> Result<()> {
         thread::sleep(Duration::from_millis(50));
     }
     anyhow::bail!("寻枢已经运行，但暂时无法唤起现有窗口")
+}
+
+/// 供本地升级、试用切换使用。只请求指定配置的宿主按托盘菜单的正常路径退出。
+pub fn exit_background(data_dir: &Path) -> Result<()> {
+    xs_platform::validate_local_path(data_dir, true)?;
+    let title = wide(profile_id(data_dir));
+    let class = wide(WINDOW_CLASS);
+    let find = || unsafe { FindWindowW(class.as_ptr(), title.as_ptr()) };
+    let hwnd = find();
+    if hwnd.is_null() {
+        return Ok(());
+    }
+    let mut response = 0;
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_CLOSE,
+            0,
+            0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            2000,
+            &mut response,
+        )
+    };
+    ensure!(sent != 0, "寻枢暂时未响应，未强制结束进程");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while find() == hwnd {
+        ensure!(Instant::now() < deadline, "寻枢尚未退出，请稍后重试");
+        thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
 }
 
 pub fn run(
@@ -1055,6 +1074,20 @@ pub fn run(
         };
     }
     let class = wide(WINDOW_CLASS);
+    // 配置锁仍用于定向唤起，桌面会话锁阻止不同配置各自启动一套托盘和监听。
+    let session_name = wide(r"Local\Xunshu.Desktop.SingleTray");
+    let session = unsafe { CreateMutexW(null(), 0, session_name.as_ptr()) };
+    let busy = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    if session.is_null() {
+        return Err(os_error("无法创建寻枢会话锁"));
+    }
+    let _session = Handle(session);
+    if busy || !unsafe { FindWindowW(class.as_ptr(), null()) }.is_null() {
+        if background {
+            return Ok(());
+        }
+        anyhow::bail!("寻枢已使用另一份配置在托盘运行。请先在托盘菜单退出寻枢，再打开此版本。");
+    }
     let instance = unsafe { GetModuleHandleW(null()) };
     let mut window_class: WNDCLASSW = unsafe { zeroed() };
     window_class.lpfnWndProc = Some(window_proc);
@@ -1105,12 +1138,12 @@ pub fn run(
         font,
         autostart_name: format!("Xunshu.{profile}"),
         renderer: None,
+        last_reopen: None,
         queries,
         pending_view: None,
         watch: None,
-        content_watch: None,
-        content_check: Instant::now(),
         watch_paused: false,
+        scan_wait: None,
         watch_retry: Instant::now(),
         scan: None,
         scan_finished: None,
@@ -1302,24 +1335,106 @@ fn is_foreground_fullscreen() -> bool {
 
 static LAST_FILE_DIALOG: AtomicIsize = AtomicIsize::new(0);
 
-fn is_standard_file_dialog(hwnd: HWND) -> bool {
+/// 识别的文件对话框类型（标准 Windows 对话框与国产 WPS 自绘对话框）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DialogKind {
+    StandardWin32,
+    WpsCustom,
+}
+
+fn window_class_name(hwnd: HWND) -> String {
+    let mut class_buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&class_buf[..len as usize])
+}
+
+fn window_title_text(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+fn window_text_via_message(hwnd: HWND) -> String {
+    let len = unsafe { SendMessageW(hwnd, WM_GETTEXTLENGTH, 0, 0) };
+    if len <= 0 || len > 4096 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (len as usize) + 1];
+    let copied = unsafe {
+        SendMessageW(
+            hwnd,
+            WM_GETTEXT,
+            buf.len() as WPARAM,
+            buf.as_mut_ptr() as LPARAM,
+        )
+    };
+    if copied <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..copied as usize])
+}
+
+fn classify_file_dialog(hwnd: HWND) -> Option<DialogKind> {
     if hwnd.is_null() {
-        return false;
+        return None;
     }
     unsafe {
-        if IsWindow(hwnd) == 0 {
-            return false;
+        if IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 {
+            return None;
         }
-        let mut class_buf = [0u16; 64];
-        let len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
-        len > 0 && String::from_utf16_lossy(&class_buf[..len as usize]) == "#32770"
+        let class = window_class_name(hwnd);
+        if class == "#32770" {
+            // 校验必须包含文件视图或经典文件名组合框，避免误把普通消息弹窗当成文件对话框。
+            let has_dui = !FindWindowExW(
+                hwnd,
+                null_mut(),
+                wide("DUIViewWndClassName").as_ptr(),
+                null(),
+            )
+            .is_null();
+            let has_shell =
+                !FindWindowExW(hwnd, null_mut(), wide("SHELLDLL_DefView").as_ptr(), null())
+                    .is_null();
+            let has_combo =
+                !FindWindowExW(hwnd, null_mut(), wide("ComboBoxEx32").as_ptr(), null()).is_null();
+            if has_dui || has_shell || has_combo {
+                return Some(DialogKind::StandardWin32);
+            }
+            return None;
+        }
+        // 国产 WPS Office（wps/et/wpp）及 Qt 自绘打开/保存对话框识别（纯无注入模式）。
+        let title = window_title_text(hwnd);
+        let is_file_title = title.contains("打开")
+            || title.contains("另存为")
+            || title.contains("保存")
+            || title.contains("选择文件")
+            || title.contains("选择文件夹")
+            || title.contains("导出")
+            || title.contains("插入")
+            || title.eq_ignore_ascii_case("Open")
+            || title.eq_ignore_ascii_case("Save As");
+        let is_wps_or_qt_class = class.contains("KSO")
+            || class.contains("WPS")
+            || class.contains("Qt5QWindow")
+            || class.contains("Qt6QWindow")
+            || class.contains("QWidget");
+        if is_file_title && is_wps_or_qt_class {
+            return Some(DialogKind::WpsCustom);
+        }
+        None
     }
 }
 
-/// 在唤起寻枢窗口前缓存当前前台的 Windows 打开/保存对话框句柄，避免焦点切换后丢失目标。
+/// 在唤起寻枢窗口前缓存当前前台的文件打开/保存对话框句柄（含标准对话框与 WPS 对话框）。
 fn remember_active_file_dialog() {
     let fg = unsafe { GetForegroundWindow() };
-    if is_standard_file_dialog(fg) {
+    if classify_file_dialog(fg).is_some() {
         LAST_FILE_DIALOG.store(fg as isize, Ordering::Release);
     }
 }
@@ -1328,22 +1443,199 @@ pub(crate) fn set_cached_file_dialog(hwnd: isize) {
     LAST_FILE_DIALOG.store(hwnd, Ordering::Release);
 }
 
-/// Listary 式 Quick Switch 底层入口：优先使用唤起前缓存的标准 Windows 文件对话框（#32770）
-/// 句柄（其次检查当前前台），将路径直接导航到目标目录。
+/// 通过 Windows UI Automation（无 DLL 注入、政企杀软零误报）向 WPS/自绘文件对话框导航目标目录。
+fn jump_dialog_via_uia(dialog: HWND, target: &str) -> Result<bool> {
+    use windows::{
+        core::BSTR,
+        Win32::{
+            Foundation::HWND as WinHwnd,
+            System::{
+                Com::{
+                    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+                    COINIT_APARTMENTTHREADED,
+                },
+                Variant::VARIANT,
+            },
+            UI::Accessibility::{
+                CUIAutomation, IUIAutomation, IUIAutomationValuePattern, TreeScope_Descendants,
+                UIA_ControlTypePropertyId, UIA_EditControlTypeId, UIA_ValuePatternId,
+            },
+        },
+    };
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let _guard = ComGuard(hr.is_ok());
+
+    let automation: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+            .context("无法初始化 Windows UI Automation")?;
+    let root = unsafe { automation.ElementFromHandle(WinHwnd(dialog)) }
+        .context("无法绑定目标对话框 UIA 句柄")?;
+    let cond = unsafe {
+        automation.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_EditControlTypeId.0),
+        )
+    }?;
+    let edits = unsafe { root.FindAll(TreeScope_Descendants, &cond) }?;
+    let count = unsafe { edits.Length() }.unwrap_or(0);
+    if count <= 0 {
+        return Ok(false);
+    }
+
+    // 优先寻找名称含“地址/路径/文件夹/文件名”的可写 Edit 控件，否则取最后一个 Edit。
+    let mut chosen = None;
+    for i in 0..count {
+        let Ok(elem) = (unsafe { edits.GetElement(i) }) else {
+            continue;
+        };
+        let name = unsafe { elem.CurrentName() }
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        if name.contains("地址")
+            || name.contains("路径")
+            || name.contains("文件名")
+            || name.contains("File name")
+            || name.contains("Address")
+        {
+            chosen = Some(elem);
+            break;
+        }
+        chosen = Some(elem);
+    }
+
+    let Some(edit_elem) = chosen else {
+        return Ok(false);
+    };
+    let pattern: IUIAutomationValuePattern =
+        unsafe { edit_elem.GetCurrentPatternAs(UIA_ValuePatternId) }
+            .context("目标对话框编辑框不支持 ValuePattern")?;
+    let saved_name = unsafe { pattern.CurrentValue() }
+        .map(|b| b.to_string())
+        .unwrap_or_default();
+    let preserve_filename = !saved_name.is_empty()
+        && !saved_name.contains('\\')
+        && !saved_name.contains('/')
+        && !saved_name.contains(':');
+
+    unsafe {
+        SetForegroundWindow(dialog);
+        let _ = edit_elem.SetFocus();
+        pattern.SetValue(&BSTR::from(target))?;
+    }
+    // 发送回车让对话框导航到目标目录。
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_RETURN,
+                    wScan: 0,
+                    dwFlags: 0,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_RETURN,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+    ];
+    unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        )
+    };
+
+    // 若原为“另存为”对话框且已有未含路径的文件名，稍后恢复文件名避免冲掉用户输入。
+    if preserve_filename {
+        thread::sleep(Duration::from_millis(90));
+        let _ = unsafe { pattern.SetValue(&BSTR::from(saved_name.as_str())) };
+    }
+    Ok(true)
+}
+
+/// 枚举当前桌面已打开的资源管理器窗口目录路径（用于 Quick Switch 一键瞬移）。
+pub(crate) fn list_open_explorer_paths() -> Vec<PathBuf> {
+    struct State {
+        paths: Vec<PathBuf>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        if window_class_name(hwnd) != "CabinetWClass" {
+            return 1;
+        }
+        // 在资源管理器窗口子树中查找包含“地址: ”或盘符路径的 ToolbarWindow32。
+        unsafe extern "system" fn child_proc(child: HWND, lparam: LPARAM) -> i32 {
+            let state = unsafe { &mut *(lparam as *mut State) };
+            if window_class_name(child) == "ToolbarWindow32" {
+                let text = window_title_text(child);
+                let candidate = text
+                    .strip_prefix("地址: ")
+                    .or_else(|| text.strip_prefix("Address: "))
+                    .unwrap_or(&text)
+                    .trim();
+                let path = PathBuf::from(candidate);
+                if path.is_absolute() && path.is_dir() && !state.paths.contains(&path) {
+                    state.paths.push(path);
+                    return 0;
+                }
+            }
+            1
+        }
+        unsafe { EnumChildWindows(hwnd, Some(child_proc), lparam) };
+        1
+    }
+
+    let mut state = State { paths: Vec::new() };
+    unsafe { EnumWindows(Some(enum_proc), (&raw mut state) as LPARAM) };
+    state.paths
+}
+
+/// Listary 式 Quick Switch 底层入口：
+/// 优先使用唤起前缓存的文件对话框句柄（支持标准 `#32770` 与国产 WPS 自绘对话框），
+/// 跳转目录时自动保护“另存为”中用户已输入的文件名，绝不冲掉标题。
 pub(crate) fn jump_active_file_dialog(target_dir: &Path) -> Result<bool> {
     let target = target_dir.to_str().context("目标目录路径无效")?;
     unsafe {
         let cached = LAST_FILE_DIALOG.load(Ordering::Acquire) as HWND;
-        let dialog = if is_standard_file_dialog(cached) {
-            cached
+        let (dialog, kind) = if let Some(kind) = classify_file_dialog(cached) {
+            (cached, kind)
         } else {
             let fg = GetForegroundWindow();
-            if is_standard_file_dialog(fg) {
-                fg
-            } else {
+            let Some(kind) = classify_file_dialog(fg) else {
                 return Ok(false);
-            }
+            };
+            (fg, kind)
         };
+
+        if kind == DialogKind::WpsCustom {
+            return jump_dialog_via_uia(dialog, target);
+        }
+
         let combo_ex = FindWindowExW(dialog, null_mut(), wide("ComboBoxEx32").as_ptr(), null());
         let combo = if !combo_ex.is_null() {
             FindWindowExW(combo_ex, null_mut(), wide("ComboBox").as_ptr(), null())
@@ -1356,11 +1648,27 @@ pub(crate) fn jump_active_file_dialog(target_dir: &Path) -> Result<bool> {
             FindWindowExW(dialog, null_mut(), wide("Edit").as_ptr(), null())
         };
         if edit.is_null() {
-            return Ok(false);
+            return jump_dialog_via_uia(dialog, target);
         }
+
+        // 先保存原有文件名（例如“另存为”中的 `关于XX的请示.docx`），导航后再还原。
+        let previous_text = window_text_via_message(edit);
+        let preserve_filename = !previous_text.is_empty()
+            && !previous_text.contains('\\')
+            && !previous_text.contains('/')
+            && !previous_text.contains(':');
+
+        SetForegroundWindow(dialog);
         let path_w = wide(target);
         SendMessageW(edit, WM_SETTEXT, 0, path_w.as_ptr() as LPARAM);
         PostMessageW(edit, WM_KEYDOWN, VK_RETURN as WPARAM, 0);
+        PostMessageW(edit, WM_KEYUP, VK_RETURN as WPARAM, 0);
+
+        if preserve_filename {
+            thread::sleep(Duration::from_millis(80));
+            let restore_w = wide(&previous_text);
+            SendMessageW(edit, WM_SETTEXT, 0, restore_w.as_ptr() as LPARAM);
+        }
         Ok(true)
     }
 }
@@ -1368,12 +1676,7 @@ pub(crate) fn jump_active_file_dialog(target_dir: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tray_brand_png_loads_as_native_icon() {
-        let tray = Tray::new(std::ptr::null_mut());
-        assert!(!tray.icon.is_null(), "内置托盘图标未被 Windows 解码");
-    }
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
 
     #[test]
     fn login_arguments_quote_spaces_quotes_and_trailing_slashes() {
@@ -1398,20 +1701,60 @@ mod tests {
     }
 
     #[test]
-    fn activation_distinguishes_a_resident_older_build_from_the_current_install() {
-        let active = Path::new(r"D:\Xunshu\versions\release-active\xs-ui.exe");
-        assert!(different_release_in_same_install(
-            active,
-            Path::new(r"d:\xunshu\versions\release-prior\xs-ui.exe")
-        ));
-        assert!(!different_release_in_same_install(active, active));
-        assert!(!different_release_in_same_install(
-            active,
-            Path::new(r"D:\portable\xs-ui.exe")
-        ));
-        assert!(!different_release_in_same_install(
-            active,
-            Path::new(r"D:\isolated\versions\release-other\xs-ui.exe")
-        ));
+    fn tray_icon_png_embeds_valid_png_and_creates_win32_icon() {
+        assert!(TRAY_ICON_PNG.starts_with(&[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n']));
+        let hicon = load_tray_icon();
+        assert!(
+            !hicon.is_null(),
+            "应能从内嵌 xunshu-tray.png 创建 Win32 HICON"
+        );
+        unsafe {
+            assert_ne!(DestroyIcon(hicon), 0);
+        }
+    }
+
+    #[test]
+    fn watch_diag_log_appends_under_limit_and_rotates_to_dot_one_when_oversized() {
+        use std::io::Write as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let limit = 64_u64;
+        // 首次打开：低于阈值时正常追加写入
+        {
+            let mut f = open_watch_diag_log_with_limit(tmp.path(), limit).unwrap();
+            writeln!(f, "event-1").unwrap();
+        }
+        {
+            let mut f = open_watch_diag_log_with_limit(tmp.path(), limit).unwrap();
+            writeln!(f, "event-2").unwrap();
+        }
+        let log_path = tmp.path().join(WATCH_DIAG_LOG_FILE);
+        let backup_path = tmp.path().join(WATCH_DIAG_BACKUP_FILE);
+        let first_body = std::fs::read_to_string(&log_path).unwrap();
+        assert!(first_body.contains("event-1") && first_body.contains("event-2"));
+        assert!(!backup_path.exists());
+
+        // 写超阈值后再次打开：自动轮转为 .1 并新建截断主日志
+        std::fs::write(&log_path, vec![b'x'; limit as usize + 16]).unwrap();
+        {
+            let mut f = open_watch_diag_log_with_limit(tmp.path(), limit).unwrap();
+            writeln!(f, "after-rotate").unwrap();
+        }
+        assert!(backup_path.exists());
+        assert_eq!(std::fs::metadata(&backup_path).unwrap().len(), limit + 16);
+        let rotated_body = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(rotated_body.trim(), "after-rotate");
+
+        // 二次超限：覆盖旧 .1 保持总盘占严格有界
+        std::fs::write(&log_path, vec![b'y'; limit as usize + 8]).unwrap();
+        {
+            let mut f = open_watch_diag_log_with_limit(tmp.path(), limit).unwrap();
+            writeln!(f, "second-rotate").unwrap();
+        }
+        assert_eq!(std::fs::metadata(&backup_path).unwrap().len(), limit + 8);
+        assert_eq!(
+            std::fs::read_to_string(&log_path).unwrap().trim(),
+            "second-rotate"
+        );
     }
 }

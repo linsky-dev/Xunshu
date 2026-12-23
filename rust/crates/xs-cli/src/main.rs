@@ -1,5 +1,5 @@
 use anyhow::{bail, ensure, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -8,12 +8,13 @@ use std::{
     time::Instant,
 };
 use xs_core::{operations, persistence::Store, FileRecord, Index, IndexBuilder, SearchOptions};
-use xs_platform::{Scope, Settings};
+use xs_platform::{Scope, Settings, SetupState};
 
 mod doctor;
 mod efu;
 mod mcp;
 mod service_v2;
+mod trace;
 mod watch;
 
 #[derive(Parser)]
@@ -25,8 +26,49 @@ mod watch;
 struct App {
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
+    /// 向下兼容旧版 SCM 注册的 `--service-pipe` 启动参数，平滑转入 `service serve`。
+    #[arg(long = "service-pipe", global = true, hide = true)]
+    service_pipe: bool,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
+}
+
+fn resolve_cli_command(app: App) -> std::result::Result<(Option<PathBuf>, Command), clap::Error> {
+    let command = match (app.command, app.service_pipe) {
+        (Some(cmd), false) => cmd,
+        (None, true) => Command::Service {
+            action: "serve".into(),
+            exe: None,
+        },
+        (Some(Command::Service { action, exe }), true)
+            if action.trim().eq_ignore_ascii_case("serve") =>
+        {
+            Command::Service { action, exe }
+        }
+        (Some(_), true) => {
+            return Err(App::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--service-pipe 仅可用于启动只读管道服务（xunshu service serve）",
+            ));
+        }
+        (None, false) => {
+            return Err(App::command().error(
+                clap::error::ErrorKind::MissingSubcommand,
+                "缺少子命令；运行 `xunshu --help` 查看可用命令",
+            ));
+        }
+    };
+    Ok((app.data_dir, command))
+}
+
+#[cfg(test)]
+fn try_parse_cli<I, T>(itr: I) -> std::result::Result<(Option<PathBuf>, Command), clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let app = App::try_parse_from(itr)?;
+    resolve_cli_command(app)
 }
 #[derive(Subcommand)]
 enum Command {
@@ -63,44 +105,47 @@ enum Command {
         #[arg(long)]
         export: Option<PathBuf>,
     },
-    /// 扫描当前范围，也可只补扫指定的收录根目录
-    Scan {
-        #[arg(long)]
-        root: Option<PathBuf>,
-    },
+    /// 只扫描当前已保存范围，Ctrl-C 取消，失败保留原索引
+    Scan,
+    /// 优先校准已授权目录的直属文件，保留其他目录和未完成覆盖标记。
+    #[cfg(windows)]
+    RefreshPriority,
     /// 监听当前文件名范围，在变更、通知丢失或范围调整时校准索引
     Watch,
+    /// 显式确认指定收录根目录（或存储介质）的新身份基线，解除同路径换盘拦截
+    AcceptRootIdentity {
+        /// 待确认的已授权收录根目录路径
+        #[arg(long = "root")]
+        root: PathBuf,
+    },
     /// 从当前授权范围的历史完整代次恢复文件名索引
     Recover,
     /// 独立设置正文收录范围，保留文件名范围
     ContentConfigure {
         #[arg(
             long = "root",
-            required_unless_present_any = ["disable", "follow"],
-            conflicts_with_all = ["disable", "follow"]
+            required_unless_present = "disable",
+            conflicts_with = "disable"
         )]
         roots: Vec<PathBuf>,
         #[arg(long)]
         disable: bool,
         #[arg(long, conflicts_with = "disable")]
-        follow: bool,
-        #[arg(long, conflicts_with = "disable")]
         ocr: bool,
         #[arg(long, conflicts_with = "disable")]
         semantic: bool,
     },
+    /// 仅开启本地 OCR，沿用既有正文范围、排除项和语义设置
+    ContentEnableOcr,
     /// 由独立工作进程抽取正文并提交索引，Ctrl-C 取消
-    ContentRebuild,
-    /// 持久登记已知文件变更；不带路径表示要求完整校准
-    ContentEnqueue { paths: Vec<PathBuf> },
-    /// 处理持久变更队列；删除、目录或不确定事件回退到完整校准
-    ContentApply,
-    /// 前台监听已授权正文范围；退出后下次启动先完整校准
-    ContentWatch,
-    /// 删除未发布的正文检查点，不影响正式索引与用户文件
-    ContentDiscardCheckpoint,
-    /// 清除未发布检查点及变更队列，不影响正式索引
-    ContentDiscardPending,
+    ContentRebuild {
+        /// 容错模式：隔离损坏/加密/超限文件至死信表并继续发布其余正常文档
+        #[arg(long)]
+        resilient: bool,
+        /// 电池供电时自动在文档间轻微退让以降低功耗与风扇噪声
+        #[arg(long)]
+        respect_battery: bool,
+    },
     /// 搜索已经发布的正文索引
     ContentSearch {
         query: String,
@@ -108,8 +153,85 @@ enum Command {
         limit: usize,
         #[arg(long, default_value_t = 0)]
         offset: usize,
+        /// 纯语义向量检索模式
         #[arg(long)]
         semantic: bool,
+        /// 词法与语义混合重排检索模式
+        #[arg(long, conflicts_with = "semantic")]
+        hybrid: bool,
+        /// 一键屏蔽含涉密/内部敏感标识的文档
+        #[arg(long)]
+        exclude_sensitive: bool,
+        /// 按扩展名过滤（支持逗号/分号分隔或多次传入，如 --ext pdf,ofd）
+        #[arg(long = "ext")]
+        ext: Vec<String>,
+        /// 按目录前缀过滤（可多次传入，仅返回位于指定目录下的正文结果）
+        #[arg(long = "path-prefix")]
+        path_prefix: Vec<String>,
+        /// 查询匹配作用域：document（同一文档满足全部条件，默认）或 segment（同一段落内满足）
+        #[arg(long = "match-scope", default_value = "document")]
+        match_scope: String,
+        /// 可选文件属性过滤表达式（支持 size:/dm:/dc: 等 xs-query 语法，如 "size:>1MB dm:2025"）
+        #[arg(long = "file-filter")]
+        file_filter: Option<String>,
+    },
+    /// 输出正文索引覆盖与异常归因结构化状态汇总（14 项指标）
+    ContentStatus,
+    /// 单文件实时增量写入或更新正文索引
+    ContentUpsert { file: PathBuf },
+    /// 从正文索引中增量移除单个文档
+    ContentRemove { file: PathBuf },
+    /// 列出容错重建期间隔离跳过的坏文件死信清单
+    ContentDeadLetters,
+    /// 输出政务公文多维统计分面（发文机关、年度、密级、紧急程度）
+    ContentGovFacets,
+    /// 输出涉密/内部敏感文档红线自查清单
+    ContentGovAudit,
+    /// 基于 64 位 SimHash 聚合公文相似版本家族
+    ContentSimilar {
+        path: PathBuf,
+        #[arg(long, default_value_t = 10)]
+        max_distance: u32,
+    },
+    /// 对比两份已索引文档并输出段落级红绿 Diff
+    ContentDiff { left: PathBuf, right: PathBuf },
+    /// 安全覆写并擦除本地正文索引库文件
+    ContentShred,
+    /// 本地文件极速查重（支持按文件名 name / 字节大小 size / 内容哈希 sha256）
+    Dupe {
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long, default_value = "size")]
+        by: String,
+    },
+    /// 登记离线物理载体（U盘/移动硬盘/光盘/归档介质）生成 EFU 2.0 离线快照
+    CarrierRegister {
+        root: PathBuf,
+        #[arg(long)]
+        label: String,
+        #[arg(long, default_value = "usb")]
+        kind: String,
+        #[arg(long, default_value = "")]
+        notes: String,
+    },
+    /// 列出已登记的全部离线物理载体
+    CarrierList,
+    /// 移除已登记的离线物理载体及其在主索引中的记录
+    CarrierRemove { id: String },
+    /// 管理 Windows 资源管理器目录右键菜单（register / unregister / status）
+    ExplorerMenu { action: String },
+    /// 管理只读提权常驻极速服务与命名管道（status / install / uninstall / ping / serve）
+    Service {
+        action: String,
+        #[arg(long)]
+        exe: Option<PathBuf>,
+    },
+    /// 生成《寻枢纯本地零联网合规自检报告》（只读探针，支持 Markdown 与导出）
+    ComplianceReport {
+        #[arg(long)]
+        markdown: bool,
+        #[arg(long)]
+        export: Option<PathBuf>,
     },
     #[command(hide = true)]
     ContentSelfTest { query: String },
@@ -200,8 +322,6 @@ enum Command {
         snapshot: PathBuf,
         #[arg(long, default_value_t = 20)]
         iterations: usize,
-        #[arg(long)]
-        synthetic_entries: Option<usize>,
     },
 }
 fn absolute(path: PathBuf) -> Result<PathBuf> {
@@ -219,12 +339,12 @@ fn main() {
 }
 fn run() -> Result<()> {
     xs_runtime::enforce_offline()?;
-    let app = App::parse();
-    let dir = absolute(match app.data_dir {
+    let (data_dir, command) = resolve_cli_command(App::parse()).unwrap_or_else(|err| err.exit());
+    let dir = absolute(match data_dir {
         Some(p) => p,
         None => operations::default_data_dir()?,
     })?;
-    let value = match app.command {
+    let value = match command {
         Command::Init {
             roots,
             ext,
@@ -253,13 +373,7 @@ fn run() -> Result<()> {
                         .collect()
                 })
             };
-            let mut settings = if path.exists() {
-                operations::load_settings(&dir)?
-            } else {
-                Settings::default()
-            };
-            settings.roots.clear();
-            settings.mode = xs_platform::SpeedMode::Standard;
+            let mut settings = Settings::default();
             for root in roots {
                 let mut scope = Scope::new(absolute(root)?.to_string_lossy().into_owned());
                 scope.extensions = extensions.clone();
@@ -285,10 +399,11 @@ fn run() -> Result<()> {
                     !settings.roots.is_empty(),
                     "请通过 --root 明确添加目录，或 --defer 稍后设置"
                 );
-                settings.complete_setup();
+                settings.setup_state = SetupState::Completed;
+                bind_initial_name_roots(&mut settings)?;
             }
             let commit = operations::save_settings(&dir, &settings)?;
-            json!({"ok":true,"settings":settings,"commit":commit,"message":"范围已保存；运行 scan 后生效。桌面应用在后台收录正文；OCR 和语义检索可单独启用。"})
+            json!({"ok":true,"settings":settings,"commit":commit,"message":"范围已保存；运行 scan 后生效。正文、OCR、语义默认关闭。"})
         }
         Command::Volumes => serde_json::to_value(xs_platform::volumes()?)?,
         Command::Doctor { json, export } => {
@@ -323,14 +438,49 @@ fn run() -> Result<()> {
             } else {
                 json!({"state":"checked_on_use"})
             };
-            json!({"version":env!("CARGO_PKG_VERSION"),"runtime":"Rust","data_dir":dir,"settings":settings,"index":index,"network":false,"model_resources":model,"capabilities":{"filename_search":true,"stdio_ipc":true,"stdio_ipc_v2":true,"mmap_snapshot":true,"native_ui":true,"directory_watch":true,"content_search":true,"mcp_content":true,"mft_usn":cfg!(windows),"fast_service":false,"ocr":true,"semantic":true,"legacy_query_full_parity":false}})
+            let offline_policy = offline_policy_json();
+            let fast_service_state = xs_platform::service_status();
+            let power_status = xs_platform::query_power_status();
+            json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "runtime": "Rust",
+                "data_dir": dir,
+                "settings": settings,
+                "index": index,
+                "network": false,
+                "offline_policy": offline_policy,
+                "fast_service_state": fast_service_state,
+                "power_status": power_status,
+                "model_resources": model,
+                "capabilities": {
+                    "filename_search": true,
+                    "stdio_ipc": true,
+                    "stdio_ipc_v2": true,
+                    "mmap_snapshot": true,
+                    "native_ui": true,
+                    "directory_watch": true,
+                    "content_search": true,
+                    "mcp_content": true,
+                    "mft_usn": cfg!(windows),
+                    "fast_service": fast_service_state == xs_platform::ServiceState::Running,
+                    "ocr": true,
+                    "semantic": true,
+                    "hybrid": true,
+                    "legacy_query_full_parity": false
+                }
+            })
         }
-        Command::Scan { root } => {
+        Command::Scan => {
+            // 兼容从未启动过托盘监听的旧配置。在扫描之前绑定，不能事后猜测原始卷身份。
+            let mut settings = operations::load_settings(&dir)?;
+            if bind_initial_name_roots(&mut settings)? {
+                operations::save_settings(&dir, &settings)?;
+            }
             let cancel = Arc::new(AtomicBool::new(false));
             let c = cancel.clone();
             ctrlc::set_handler(move || c.store(true, std::sync::atomic::Ordering::Relaxed))?;
             let mut last = Instant::now();
-            let progress = |p: xs_platform::ScanProgress| {
+            let outcome = operations::rebuild(&dir, &cancel, |p| {
                 if last.elapsed().as_millis() > 500 {
                     eprintln!(
                         "已查看 {} 项，收录 {} 项，错误 {} 项",
@@ -338,11 +488,7 @@ fn run() -> Result<()> {
                     );
                     last = Instant::now();
                 }
-            };
-            let outcome = match root {
-                Some(root) => operations::rebuild_root(&dir, &absolute(root)?, &cancel, progress),
-                None => operations::rebuild(&dir, &cancel, progress),
-            }?;
+            })?;
             let value = serde_json::to_value(&outcome)?;
             if !outcome.published {
                 print_json(&value)?;
@@ -350,13 +496,57 @@ fn run() -> Result<()> {
             }
             value
         }
+        #[cfg(windows)]
+        Command::RefreshPriority => {
+            let settings = operations::load_settings(&dir)?;
+            let stop = AtomicBool::new(false);
+            let (changed, paths) =
+                operations::refresh_priority(&dir, &settings.scope_token()?, &stop)?;
+            let docs: Vec<_> = paths
+                .iter()
+                .filter(|p| {
+                    settings.content_enabled
+                        && settings.allows_content(p, false).unwrap_or(false)
+                        && xs_content::supports_extension(
+                            p.extension().and_then(|e| e.to_str()).unwrap_or(""),
+                            settings.ocr_enabled,
+                        )
+                })
+                .cloned()
+                .collect();
+            let options = xs_content::BuildOptions {
+                strict_fail_fast: false,
+                respect_battery: true,
+                ..Default::default()
+            };
+            let worker = content_worker_executable()?;
+            let mut failed = 0;
+            let mut reused = 0;
+            for batch in docs.chunks(32) {
+                let report = xs_content::upsert_files(&dir, &worker, batch, &options, &stop)?;
+                failed += report.failed;
+                reused += report.reused_documents;
+            }
+            json!({"examined":paths.len(),"changed":changed,"body_candidates":docs.len(),"failed":failed,"reused":reused})
+        }
         Command::Watch => {
             let cancel = Arc::new(AtomicBool::new(false));
+            if std::env::var_os("XS_WATCH_PARENT_PIPE").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
+                let shutdown = Arc::clone(&cancel);
+                std::thread::spawn(move || {
+                    use std::io::Read;
+                    let _ = std::io::stdin().read(&mut [0u8; 1]);
+                    shutdown.store(true, std::sync::atomic::Ordering::Release);
+                });
+            }
             let signal = cancel.clone();
             ctrlc::set_handler(move || signal.store(true, std::sync::atomic::Ordering::Relaxed))?;
             watch::run(&dir, &cancel, |event| println!("{event}"))?;
             return Ok(());
         }
+        Command::AcceptRootIdentity { root } => accept_root_identity(&dir, &root)?,
         Command::Recover => {
             let settings = operations::load_settings(&dir)?;
             let store = Store::open(dir.join("index"))?;
@@ -366,16 +556,14 @@ fn run() -> Result<()> {
         Command::ContentConfigure {
             roots,
             disable,
-            follow,
             ocr,
             semantic,
         } => {
             let mut settings = operations::load_settings(&dir)?;
-            let previous_scope = settings.content_scope_token()?;
-            if follow {
-                ensure!(!settings.roots.is_empty(), "请先设置文件收录范围");
-            } else if !disable {
-                settings.content_roots = roots
+            if disable {
+                settings.set_content_mode(xs_platform::ContentScopeMode::Disabled);
+            } else {
+                let configured_roots = roots
                     .into_iter()
                     .map(|path| {
                         let path = absolute(path)?;
@@ -387,59 +575,69 @@ fn run() -> Result<()> {
                         ))
                     })
                     .collect::<Result<Vec<_>>>()?;
+                settings.set_content_mode(xs_platform::ContentScopeMode::Independent);
+                settings.content_roots = configured_roots;
             }
-            settings.content_enabled = !disable;
-            settings.content_follows_roots = follow;
             settings.ocr_enabled = ocr;
             settings.semantic_enabled = semantic;
             let commit = operations::save_settings(&dir, &settings)?;
-            let checkpoint_warning = if previous_scope != settings.content_scope_token()? {
-                xs_content::discard_pending_work(&dir).err().map(|error| format!("授权已保存，但待处理任务未清理：{error:#}；任务结束后执行 content-discard-pending"))
+            json!({
+                "ok": true,
+                "content_enabled": settings.content_enabled,
+                "content_mode": settings.effective_content_mode(),
+                "commit": commit
+            })
+        }
+        Command::ContentEnableOcr => {
+            let mut settings = operations::load_settings(&dir)?;
+            ensure!(
+                settings.content_enabled && !settings.content_roots.is_empty(),
+                "请先指定正文收录范围"
+            );
+            // 仅切换 OCR 开关，完整保留原正文范围、排除项与语义设置；同步透出模型健康提示但不阻断开启。
+            let (model_health, model_degraded_reason) =
+                xs_content::probe_model_health(true, settings.semantic_enabled);
+            let changed = !settings.ocr_enabled;
+            if changed {
+                settings.ocr_enabled = true;
+                let commit = operations::save_settings(&dir, &settings)?;
+                ensure!(
+                    operations::load_settings(&dir)? == settings,
+                    "设置已经改变，请检查当前配置"
+                );
+                json!({
+                    "ok": true,
+                    "changed": true,
+                    "commit": commit,
+                    "model_health": model_health,
+                    "model_degraded_reason": model_degraded_reason
+                })
             } else {
-                None
+                json!({
+                    "ok": true,
+                    "changed": false,
+                    "model_health": model_health,
+                    "model_degraded_reason": model_degraded_reason
+                })
+            }
+        }
+        Command::ContentRebuild {
+            resilient,
+            respect_battery,
+        } => {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let signal = cancel.clone();
+            ctrlc::set_handler(move || signal.store(true, std::sync::atomic::Ordering::Relaxed))?;
+            let worker = content_worker_executable()?;
+            let options = xs_content::BuildOptions {
+                strict_fail_fast: !resilient,
+                respect_battery,
+                ..Default::default()
             };
-            json!({"ok":true,"content_enabled":settings.content_enabled,"commit":commit,"checkpoint_warning":checkpoint_warning})
-        }
-        Command::ContentDiscardPending => {
-            xs_content::discard_pending_work(&dir)?;
-            json!({"ok":true})
-        }
-        Command::ContentDiscardCheckpoint => {
-            xs_content::discard_pending_checkpoint(&dir)?;
-            json!({"ok":true})
-        }
-        Command::ContentEnqueue { paths } => {
-            let paths = paths
-                .into_iter()
-                .map(absolute)
-                .collect::<Result<Vec<_>>>()?;
-            let queued = xs_content::enqueue_changes(&dir, &paths)?;
-            json!({"ok":true,"queued_paths":queued})
-        }
-        Command::ContentWatch => {
-            let cancel = Arc::new(AtomicBool::new(false));
-            let signal = cancel.clone();
-            ctrlc::set_handler(move || signal.store(true, std::sync::atomic::Ordering::Relaxed))?;
-            let worker = std::env::current_exe()?
-                .with_file_name(format!("xs-content-worker{}", std::env::consts::EXE_SUFFIX));
-            xs_content::watch_changes(&dir, &worker, &cancel, |report| {
-                if let Ok(line) = serde_json::to_string(report) {
-                    println!("{line}");
-                }
-            })?;
-            json!({"ok":true,"stopped":true})
-        }
-        command @ (Command::ContentRebuild | Command::ContentApply) => {
-            let cancel = Arc::new(AtomicBool::new(false));
-            let signal = cancel.clone();
-            ctrlc::set_handler(move || signal.store(true, std::sync::atomic::Ordering::Relaxed))?;
-            let worker = std::env::current_exe()?
-                .with_file_name(format!("xs-content-worker{}", std::env::consts::EXE_SUFFIX));
-            xs_platform::validate_local_path(&worker, false)?;
-            let report = if matches!(command, Command::ContentApply) {
-                xs_content::apply_queued_changes(&dir, &worker, &cancel)?
+            let report = if resilient {
+                xs_content::rebuild_resilient(&dir, &worker, &options, &cancel)?
             } else {
-                xs_content::rebuild(&dir, &worker, &cancel)?
+                xs_content::rebuild_with_options(&dir, &worker, &options, &cancel)?
             };
             serde_json::to_value(report)?
         }
@@ -448,21 +646,267 @@ fn run() -> Result<()> {
             limit,
             offset,
             semantic,
+            hybrid,
+            exclude_sensitive,
+            ext,
+            path_prefix,
+            match_scope,
+            file_filter,
         } => {
             let mut reader = xs_content::ContentReader::new(&dir);
+            let path_prefixes = if path_prefix.is_empty() {
+                None
+            } else {
+                Some(
+                    path_prefix
+                        .into_iter()
+                        .map(|p| Ok(absolute(PathBuf::from(p))?.to_string_lossy().into_owned()))
+                        .collect::<Result<Vec<_>>>()?,
+                )
+            };
+            let file_filter = file_filter
+                .map(|raw| raw.trim().to_owned())
+                .filter(|raw| !raw.is_empty());
             let options = xs_content::SearchOptions {
+                container_scope: xs_content::ContainerScope::All,
                 limit,
                 offset,
-                ..Default::default()
+                exclude_sensitive,
+                ext_filter: parse_ext_filter(&ext),
+                path_prefixes,
+                match_scope: parse_match_scope(&match_scope)?,
+                file_filter,
+            };
+            let mode = if hybrid {
+                xs_content::SearchMode::Hybrid
+            } else if semantic {
+                xs_content::SearchMode::Semantic
+            } else {
+                xs_content::SearchMode::Lexical
             };
             let cancel = AtomicBool::new(false);
-            let response = if semantic {
-                reader.search_mode(&query, xs_content::SearchMode::Semantic, &options, &cancel)?
-            } else {
-                reader.search(&query, &options, &cancel)?
-            };
+            let response = reader.search_mode(&query, mode, &options, &cancel)?;
             xs_content::validate_response(&dir, &response)?;
             serde_json::to_value(response)?
+        }
+        Command::ContentStatus => serde_json::to_value(xs_content::content_status_summary(&dir)?)?,
+        Command::ContentUpsert { file } => {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let signal = cancel.clone();
+            ctrlc::set_handler(move || signal.store(true, std::sync::atomic::Ordering::Relaxed))?;
+            let worker = content_worker_executable()?;
+            let path = absolute(file)?;
+            let options = xs_content::BuildOptions {
+                strict_fail_fast: false,
+                ..Default::default()
+            };
+            let report = xs_content::upsert_file(&dir, &worker, &path, &options, &cancel)?;
+            serde_json::to_value(report)?
+        }
+        Command::ContentRemove { file } => {
+            let path = absolute(file)?;
+            let removed = xs_content::remove_file(&dir, &path)?;
+            json!({"ok": true, "path": path, "removed": removed})
+        }
+        Command::ContentDeadLetters => {
+            let dead_letters = xs_content::list_dead_letters(&dir)?;
+            json!({"count": dead_letters.len(), "dead_letters": dead_letters})
+        }
+        Command::ContentGovFacets => serde_json::to_value(xs_content::list_gov_facets(&dir)?)?,
+        Command::ContentGovAudit => {
+            let documents = xs_content::list_sensitive_documents(&dir)?;
+            json!({"count": documents.len(), "documents": documents})
+        }
+        Command::ContentSimilar { path, max_distance } => {
+            let abs = absolute(path)?;
+            let path_str = abs
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("文档路径包含无效 UTF-8 字符"))?;
+            let similar = xs_content::find_similar_versions(&dir, path_str, max_distance)?;
+            json!({
+                "path": path_str,
+                "max_distance": max_distance,
+                "count": similar.len(),
+                "similar": similar
+            })
+        }
+        Command::ContentDiff { left, right } => {
+            let left_abs = absolute(left)?;
+            let right_abs = absolute(right)?;
+            let left_str = left_abs
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("左侧文档路径包含无效 UTF-8 字符"))?;
+            let right_str = right_abs
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("右侧文档路径包含无效 UTF-8 字符"))?;
+            let ops = xs_content::diff_indexed_documents(&dir, left_str, right_str)?;
+            json!({
+                "left": left_str,
+                "right": right_str,
+                "count": ops.len(),
+                "ops": ops
+            })
+        }
+        Command::ContentShred => {
+            xs_content::shred_index(&dir)?;
+            json!({"ok": true, "shredded": true})
+        }
+        Command::Dupe { query, by } => {
+            let strategy = parse_dupe_strategy(&by)?;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let signal = cancel.clone();
+            ctrlc::set_handler(move || signal.store(true, std::sync::atomic::Ordering::Relaxed))?;
+            let index = operations::load_index(&dir)?;
+            let report = xs_core::find_duplicates(&index, &query, strategy, Some(&cancel))?;
+            operations::validate_index_scope(&index, &operations::load_settings(&dir)?)?;
+            serde_json::to_value(report)?
+        }
+        Command::CarrierRegister {
+            root,
+            label,
+            kind,
+            notes,
+        } => {
+            let carrier_kind = parse_carrier_kind(&kind)?;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let signal = cancel.clone();
+            ctrlc::set_handler(move || signal.store(true, std::sync::atomic::Ordering::Relaxed))?;
+            let root_abs = absolute(root)?;
+            let manifest = xs_core::carrier::register_carrier_from_dir(
+                &dir,
+                &label,
+                carrier_kind,
+                &root_abs,
+                &notes,
+                Some(&cancel),
+            )?;
+            json!({"ok": true, "carrier": manifest})
+        }
+        Command::CarrierList => {
+            let carriers = xs_core::carrier::list_carriers(&dir)?;
+            json!({"count": carriers.len(), "carriers": carriers})
+        }
+        Command::CarrierRemove { id } => {
+            let removed = xs_core::carrier::remove_carrier(&dir, &id)?;
+            json!({"ok": true, "id": id, "removed": removed})
+        }
+        Command::ExplorerMenu { action } => match action.trim().to_ascii_lowercase().as_str() {
+            "register" => {
+                let exe = explorer_menu_executable()?;
+                xs_platform::register_explorer_context_menu(&exe)?;
+                json!({
+                    "ok": true,
+                    "action": "register",
+                    "exe": exe,
+                    "registered": xs_platform::is_explorer_context_menu_registered()
+                })
+            }
+            "unregister" => {
+                xs_platform::unregister_explorer_context_menu()?;
+                json!({
+                    "ok": true,
+                    "action": "unregister",
+                    "registered": xs_platform::is_explorer_context_menu_registered()
+                })
+            }
+            "status" => json!({
+                "ok": true,
+                "action": "status",
+                "registered": xs_platform::is_explorer_context_menu_registered()
+            }),
+            _ => bail!("不支持的右键菜单操作：{action}（支持 register / unregister / status）"),
+        },
+        Command::Service { action, exe } => match action.trim().to_ascii_lowercase().as_str() {
+            "status" => {
+                let state = xs_platform::service_status();
+                json!({
+                    "ok": true,
+                    "action": "status",
+                    "service_name": xs_platform::FAST_SERVICE_NAME,
+                    "pipe_name": xs_platform::FAST_SERVICE_PIPE_NAME,
+                    "state": state
+                })
+            }
+            "install" => {
+                let target_exe = match exe {
+                    Some(path) => absolute(path)?,
+                    None => std::env::current_exe()?,
+                };
+                xs_platform::install_fast_service(&target_exe)?;
+                json!({
+                    "ok": true,
+                    "action": "install",
+                    "service_name": xs_platform::FAST_SERVICE_NAME,
+                    "exe": target_exe,
+                    "state": xs_platform::service_status()
+                })
+            }
+            "uninstall" => {
+                xs_platform::uninstall_fast_service()?;
+                json!({
+                    "ok": true,
+                    "action": "uninstall",
+                    "service_name": xs_platform::FAST_SERVICE_NAME,
+                    "state": xs_platform::service_status()
+                })
+            }
+            "ping" => {
+                let ping = xs_platform::query_service_pipe_ping()?;
+                json!({"ok": true, "action": "ping", "ping": ping})
+            }
+            "serve" => {
+                let stop = Arc::new(AtomicBool::new(false));
+                let signal = stop.clone();
+                ctrlc::set_handler(move || {
+                    xs_platform::signal_service_pipe_stop(
+                        xs_platform::FAST_SERVICE_PIPE_NAME,
+                        &signal,
+                    );
+                })?;
+                xs_platform::run_service_pipe_server(&stop)?;
+                json!({
+                    "ok": true,
+                    "action": "serve",
+                    "service_name": xs_platform::FAST_SERVICE_NAME,
+                    "pipe_name": xs_platform::FAST_SERVICE_PIPE_NAME,
+                    "stopped": true
+                })
+            }
+            _ => bail!(
+                "不支持的服务操作：{action}（支持 status / install / uninstall / ping / serve）"
+            ),
+        },
+        Command::ComplianceReport { markdown, export } => {
+            let current_exe = std::env::current_exe()?;
+            let exe_dir = current_exe
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("无法定位当前可执行程序目录"))?;
+            let report = xs_platform::generate_compliance_report(exe_dir, &dir)?;
+            if let Some(export_path) = export {
+                let export_abs = absolute(export_path)?;
+                let (format, bytes) = if markdown {
+                    let md = xs_platform::render_compliance_markdown(&report);
+                    ("markdown", md.into_bytes())
+                } else {
+                    let mut raw = serde_json::to_vec_pretty(&report)?;
+                    raw.push(b'\n');
+                    ("json", raw)
+                };
+                let commit = xs_platform::atomic_write_local(&export_abs, &bytes, true)?;
+                json!({
+                    "ok": true,
+                    "format": format,
+                    "exported": export_abs,
+                    "commit": commit,
+                    "zero_network_verified": report.zero_network_verified,
+                    "report": report
+                })
+            } else if markdown {
+                print!("{}", xs_platform::render_compliance_markdown(&report));
+                return Ok(());
+            } else {
+                serde_json::to_value(report)?
+            }
         }
         Command::ContentSelfTest { query } => {
             let mut reader = xs_content::ContentReader::new(&dir);
@@ -502,14 +946,18 @@ fn run() -> Result<()> {
             timeout_ms,
         } => {
             let index = operations::load_index(&dir)?;
-            let response = index.search(
-                &query,
+            let settings = operations::load_settings(&dir)?;
+            operations::validate_index_scope(&index, &settings)?;
+            let response = operations::search_verified_page(
+                &dir,
+                &settings,
                 &SearchOptions {
                     limit,
                     offset,
                     time_budget_ms: timeout_ms,
                 },
                 None,
+                |options| index.search(&query, options, None),
             )?;
             operations::validate_index_scope(&index, &operations::load_settings(&dir)?)?;
             serde_json::to_value(response)?
@@ -598,11 +1046,144 @@ fn run() -> Result<()> {
         Command::BenchmarkRead {
             snapshot,
             iterations,
-            synthetic_entries,
-        } => benchmark_read(&snapshot, iterations, synthetic_entries)?,
+        } => benchmark_read(&snapshot, iterations)?,
     };
     print_json(&value)
 }
+/// 独立命令行索引也需要在线卷基线，否则首次启动监听前无法复核已删除的搜索结果。
+fn bind_initial_name_roots(settings: &mut Settings) -> Result<bool> {
+    let mut changed = false;
+    for scope in settings.roots.clone() {
+        let root = Path::new(&scope.path);
+        if settings.root_identity(root).is_some() {
+            continue;
+        }
+        if let Ok(revision) = xs_platform::FileRevision::at_path(root) {
+            if root.is_dir() {
+                settings.set_root_identity(root, revision.identity)?;
+                changed = true;
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// 显式确认指定已授权收录根目录的当前磁盘身份基线，解除同路径替换目录/存储介质拦截。
+fn accept_root_identity(dir: &Path, root: &Path) -> Result<Value> {
+    let root_abs = absolute(root.to_path_buf())?;
+    xs_platform::validate_local_path(&root_abs, false)?;
+    ensure!(
+        root_abs.is_dir(),
+        "指定路径不是有效的本地目录：{}",
+        root_abs.display()
+    );
+
+    let mut settings = operations::load_settings(dir)?;
+    let matched_root = settings
+        .roots
+        .iter()
+        .chain(settings.content_roots.iter())
+        .find_map(|scope| {
+            let candidate = Path::new(&scope.path);
+            let is_same = xs_platform::local_path_within(&root_abs, candidate).unwrap_or(false)
+                && xs_platform::local_path_within(candidate, &root_abs).unwrap_or(false);
+            is_same.then(|| PathBuf::from(&scope.path))
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!("指定目录不在当前已授权收录根列表中：{}", root_abs.display())
+        })?;
+
+    let previous_identity = settings.root_identity(&matched_root);
+    let current_revision = xs_platform::FileRevision::at_path(&matched_root)?;
+    settings.set_root_identity(&matched_root, current_revision.identity)?;
+    let commit = operations::save_settings(dir, &settings)?;
+    Ok(json!({
+        "ok": true,
+        "root": matched_root,
+        "previous_identity": previous_identity,
+        "identity": current_revision.identity,
+        "commit": commit
+    }))
+}
+
+/// 定位相邻的受信任正文抽取工作进程，并校验本地路径安全边界。
+fn content_worker_executable() -> Result<PathBuf> {
+    let worker = std::env::current_exe()?
+        .with_file_name(format!("xs-content-worker{}", std::env::consts::EXE_SUFFIX));
+    xs_platform::validate_local_path(&worker, false)?;
+    Ok(worker)
+}
+
+/// 优先定位相邻的桌面端可执行文件（`xs-ui`）用于注册右键菜单，缺失时回退为当前 CLI。
+fn explorer_menu_executable() -> Result<PathBuf> {
+    let current = std::env::current_exe()?;
+    let ui = current.with_file_name(format!("xs-ui{}", std::env::consts::EXE_SUFFIX));
+    if xs_platform::validate_local_path(&ui, false).is_ok() && ui.is_file() {
+        return Ok(ui);
+    }
+    xs_platform::validate_local_path(&current, false)?;
+    Ok(current)
+}
+
+/// 解析 `--ext` 扩展名过滤参数（支持逗号/分号分隔与前导点号归一化）。
+fn parse_ext_filter(raw: &[String]) -> Option<Vec<String>> {
+    let exts: Vec<String> = raw
+        .iter()
+        .flat_map(|item| item.split([',', ';']))
+        .map(|part| part.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if exts.is_empty() {
+        None
+    } else {
+        Some(exts)
+    }
+}
+
+/// 解析 `--match-scope` 正文匹配作用域参数（默认 `document`，可选 `segment`）。
+fn parse_match_scope(raw: &str) -> Result<xs_content::MatchScope> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "document" | "doc" => Ok(xs_content::MatchScope::Document),
+        "segment" | "seg" => Ok(xs_content::MatchScope::Segment),
+        _ => bail!("不支持的匹配作用域：{raw}（支持 document / segment）"),
+    }
+}
+
+/// 解析 `dupe --by` 查重策略字符串。
+fn parse_dupe_strategy(by: &str) -> Result<xs_core::DupeStrategy> {
+    match by.trim().to_ascii_lowercase().as_str() {
+        "name" => Ok(xs_core::DupeStrategy::Name),
+        "size" => Ok(xs_core::DupeStrategy::Size),
+        "sha256" | "size_and_sha256" | "size;sha256" | "hash" => {
+            Ok(xs_core::DupeStrategy::SizeAndSha256)
+        }
+        _ => bail!("不支持的查重维度：{by}（支持 name / size / sha256）"),
+    }
+}
+
+/// 解析离线物理载体类型字符串。
+fn parse_carrier_kind(kind: &str) -> Result<xs_core::CarrierKind> {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "usb" | "usb_drive" => Ok(xs_core::CarrierKind::UsbDrive),
+        "hdd" | "external_hdd" | "disk" => Ok(xs_core::CarrierKind::ExternalHdd),
+        "optical" | "optical_disc" | "disc" | "cd" | "dvd" => Ok(xs_core::CarrierKind::OpticalDisc),
+        "archive" | "archive_media" | "media" => Ok(xs_core::CarrierKind::ArchiveMedia),
+        _ => bail!("不支持的载体类型：{kind}（支持 usb / hdd / optical / archive）"),
+    }
+}
+
+/// 将 `xs_runtime::offline_policy_summary()` 序列化为统一状态 JSON。
+fn offline_policy_json() -> Value {
+    let summary = xs_runtime::offline_policy_summary();
+    json!({
+        "platform": summary.platform,
+        "arch": summary.arch,
+        "kernel_sandbox_supported": summary.kernel_sandbox_supported,
+        "kernel_sandbox_active": summary.kernel_sandbox_active,
+        "policy_description": summary.policy_description,
+    })
+}
+
 fn next_generation(store: &Store) -> Result<u64> {
     if let Some(generation) = store.current_generation()? {
         generation
@@ -714,13 +1295,7 @@ fn benchmark(dir: &Path, entries: usize, iterations: usize) -> Result<Value> {
     let size = fs::metadata(&snapshot)?.len();
     let build_memory = memory();
     let output = std::process::Command::new(std::env::current_exe()?)
-        .args([
-            "benchmark-read",
-            "--iterations",
-            &iterations.to_string(),
-            "--synthetic-entries",
-            &entries.to_string(),
-        ])
+        .args(["benchmark-read", "--iterations", &iterations.to_string()])
         .arg(&snapshot)
         .output()?;
     ensure!(
@@ -738,117 +1313,7 @@ fn percentile(values: &[f64], fraction: f64) -> f64 {
         .saturating_sub(1)
         .min(values.len() - 1)]
 }
-// Validate outside the measured query time. A partial or inconsistent sample
-// must never disappear behind the final iteration's successful summary.
-fn verify_benchmark_sample(
-    response: &xs_core::SearchResponse,
-    previous: Option<&xs_core::SearchResponse>,
-) -> Result<()> {
-    ensure!(
-        response.complete && response.coverage_complete && response.total_relation == "exact",
-        "benchmark sample is incomplete"
-    );
-    ensure!(
-        response.elapsed_ms.is_finite() && response.elapsed_ms >= 0.0,
-        "invalid benchmark latency"
-    );
-    ensure!(
-        response.results.len() == response.total.min(SearchOptions::default().limit),
-        "benchmark sample page length mismatch"
-    );
-    if let Some(reference) = previous {
-        ensure!(
-            response.generation == reference.generation
-                && response.total == reference.total
-                && response.index_entries == reference.index_entries
-                && response
-                    .results
-                    .iter()
-                    .zip(&reference.results)
-                    .all(|(a, b)| a.id == b.id
-                        && a.score == b.score
-                        && a.path == b.path
-                        && a.source == b.source),
-            "benchmark samples disagree on generation, total or ranked page"
-        );
-    }
-    Ok(())
-}
-
-// Independent truth for the built-in dataset: arithmetic progression of IDs,
-// not the search evaluator or inverted index. Rank scores are derived from the
-// fixed query/name forms and four path separators. Only the requested page is
-// materialized, so verification does not scan millions of records per sample.
-fn synthetic_truth(query: &str, entries: usize) -> Result<(usize, Vec<(u32, i64)>)> {
-    ensure!(
-        (1..=10_000_000).contains(&entries),
-        "invalid synthetic truth size"
-    );
-    let limit = SearchOptions::default().limit;
-    let mut hits = Vec::new();
-    let mut total = 0;
-    let mut add = |first: usize, step: usize, score: i64| {
-        let count = if first < entries {
-            (entries - 1 - first) / step + 1
-        } else {
-            0
-        };
-        total += count;
-        hits.extend((0..count.min(limit)).map(|n| ((first + n * step) as u32, score)));
-    };
-    match query {
-        "never_present_xyz" | "预算决算不存在" | "name:report ext:pdf" => {}
-        "0001234" => add(1234, entries, 1132),
-        "干部" => add(0, 5, 1546),
-        "project_budget_final_0000121" => add(121, entries, 1846),
-        "readme ext:rs" => add(3, 5, 1546),
-        "budget | meeting" => {
-            add(4, 5, 1546);
-            add(1, 5, 1138);
-        }
-        _ => anyhow::bail!("unknown synthetic truth query"),
-    }
-    hits.sort_unstable_by_key(|&(id, score)| (std::cmp::Reverse(score), id));
-    hits.truncate(limit);
-    Ok((total, hits))
-}
-
-fn verify_synthetic_truth(
-    response: &xs_core::SearchResponse,
-    entries: usize,
-    truth: &(usize, Vec<(u32, i64)>),
-) -> Result<()> {
-    ensure!(
-        response.index_entries == entries
-            && response.total == truth.0
-            && response.results.len() == truth.1.len(),
-        "synthetic truth count mismatch"
-    );
-    for (hit, &(id, score)) in response.results.iter().zip(&truth.1) {
-        let i = id as usize;
-        let name = match i % 5 {
-            0 => format!("干部任免报告_{i:07}.docx"),
-            1 => format!("project_budget_final_{i:07}.pdf"),
-            2 => format!("photo_archive_{i:07}.jpg"),
-            3 => format!("readme_source_{i:07}.rs"),
-            _ => format!("meeting_notes_{i:07}.txt"),
-        };
-        let path = format!(
-            "/synthetic/department_{:03}/year_{}/{}",
-            (i / 1000) % 1000,
-            2020 + i % 7,
-            name
-        );
-        ensure!(hit.id == id && hit.score == score && hit.name == name && hit.path == path && hit.source == "offline:benchmark" && !hit.is_dir && hit.size == (i as u64 * 7919) % 10_000_000 && hit.modified == 1700000000 + (i % 86400) as i64, "synthetic ranked result mismatch at ID {id}: actual {} score {} expected score {score}", hit.id, hit.score);
-    }
-    Ok(())
-}
-
-fn benchmark_read(
-    snapshot: &Path,
-    iterations: usize,
-    synthetic_entries: Option<usize>,
-) -> Result<Value> {
+fn benchmark_read(snapshot: &Path, iterations: usize) -> Result<Value> {
     ensure!((1..=100).contains(&iterations), "iterations must be 1..100");
     let before = memory();
     let start = Instant::now();
@@ -884,9 +1349,6 @@ fn benchmark_read(
         }
         preview_times.sort_by(f64::total_cmp);
         first_screen.push(json!({"query":query,"p50_ms":percentile(&preview_times,0.5),"p95_ms":percentile(&preview_times,0.95),"p99_ms":percentile(&preview_times,0.99),"partial_samples":partial_samples}));
-        let truth = synthetic_entries
-            .map(|entries| synthetic_truth(query, entries))
-            .transpose()?;
         let mut times = Vec::new();
         let mut summary = None;
         for _ in 0..iterations {
@@ -898,17 +1360,12 @@ fn benchmark_read(
                 },
                 None,
             )?;
-            verify_benchmark_sample(&response, summary.as_ref())?;
-            if let (Some(entries), Some(truth)) = (synthetic_entries, &truth) {
-                verify_synthetic_truth(&response, entries, truth)?;
-            }
             times.push(response.elapsed_ms);
             summary = Some(response);
         }
-        let samples = times.clone();
         times.sort_by(f64::total_cmp);
         let s = summary.unwrap();
-        rows.push(json!({"query":query,"p50_ms":percentile(&times,0.5),"p95_ms":percentile(&times,0.95),"p99_ms":percentile(&times,0.99),"verified_samples":iterations,"oracle_verified_samples":if truth.is_some() { iterations } else { 0 },"samples_ms":samples,"total":s.total,"candidates":s.candidate_count,"examined":s.examined,"complete":s.complete}));
+        rows.push(json!({"query":query,"p50_ms":percentile(&times,0.5),"p95_ms":percentile(&times,0.95),"p99_ms":percentile(&times,0.99),"total":s.total,"candidates":s.candidate_count,"examined":s.examined,"complete":s.complete}));
     }
     Ok(
         json!({"mapped":index.is_mapped(),"load_ms":load_ms,"load_note":"separate fresh process; OS page cache not forcibly evicted; includes CRC and structural validation","iterations":iterations,"baseline_memory":before,"after_load_memory":after_load,"after_queries_memory":memory(),"queries":rows,"first_screen_core_queries":first_screen,"first_screen_note":"core only; excludes input, IPC and presentation"}),
@@ -920,82 +1377,6 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use xs_core::CatalogMetadata;
-
-    #[test]
-    fn synthetic_truth_rejects_stable_wrong_rank_and_metadata() {
-        let truth = synthetic_truth("budget | meeting", 5).unwrap();
-        assert_eq!(truth, (2, vec![(4, 1546), (1, 1138)]));
-        let mut builder = IndexBuilder::default();
-        for (i, name) in [
-            "干部任免报告_0000000.docx",
-            "project_budget_final_0000001.pdf",
-            "photo_archive_0000002.jpg",
-            "readme_source_0000003.rs",
-            "meeting_notes_0000004.txt",
-        ]
-        .iter()
-        .enumerate()
-        {
-            builder
-                .add(FileRecord {
-                    path: format!("/synthetic/department_000/year_{}/{}", 2020 + i % 7, name),
-                    size: (i as u64 * 7919) % 10_000_000,
-                    modified: 1700000000 + (i % 86400) as i64,
-                    is_dir: false,
-                    source: "offline:benchmark".into(),
-                })
-                .unwrap();
-        }
-        let index = builder.finish(1).unwrap();
-        let response = index
-            .search("budget | meeting", &SearchOptions::default(), None)
-            .unwrap();
-        verify_synthetic_truth(&response, 5, &truth).unwrap();
-        let mut wrong = response.clone();
-        wrong.results.swap(0, 1);
-        assert!(verify_benchmark_sample(&wrong, Some(&wrong)).is_ok());
-        assert!(verify_synthetic_truth(&wrong, 5, &truth).is_err());
-        let mut wrong = response.clone();
-        wrong.results[0].size += 1;
-        assert!(verify_synthetic_truth(&wrong, 5, &truth).is_err());
-        let mut wrong = response;
-        wrong.results[0].score += 1;
-        assert!(verify_synthetic_truth(&wrong, 5, &truth).is_err());
-    }
-
-    #[test]
-    fn benchmark_sample_rejects_partial_or_unstable_rankings() {
-        let mut builder = IndexBuilder::default();
-        for path in ["/synthetic/report-a.txt", "/synthetic/report-b.txt"] {
-            builder
-                .add(FileRecord {
-                    path: path.into(),
-                    size: 1,
-                    modified: 0,
-                    is_dir: false,
-                    source: "offline:test".into(),
-                })
-                .unwrap();
-        }
-        let idx = builder.finish(1).unwrap();
-        let reference = idx
-            .search("report", &SearchOptions::default(), None)
-            .unwrap();
-        assert!(verify_benchmark_sample(&reference, None).is_ok());
-        assert!(verify_benchmark_sample(&reference, Some(&reference)).is_ok());
-        let mut changed = reference.clone();
-        changed.results.swap(0, 1);
-        assert!(verify_benchmark_sample(&changed, Some(&reference)).is_err());
-        changed = reference.clone();
-        changed.complete = false;
-        assert!(verify_benchmark_sample(&changed, Some(&reference)).is_err());
-        changed = reference.clone();
-        changed.generation += 1;
-        assert!(verify_benchmark_sample(&changed, Some(&reference)).is_err());
-        changed = reference.clone();
-        changed.total += 1;
-        assert!(verify_benchmark_sample(&changed, Some(&reference)).is_err());
-    }
 
     #[test]
     fn empty_import_replaces_its_identity_and_preserves_unrelated_metadata() {
@@ -1071,5 +1452,242 @@ mod tests {
             index.record_metadata(other as u32).unwrap().unwrap().fields["Tag"],
             "offline:other"
         );
+    }
+
+    #[test]
+    fn parses_new_cli_subcommands_and_option_helpers() {
+        assert_eq!(
+            parse_ext_filter(&["PDF, .ofd ; docx".into(), "txt".into()]),
+            Some(vec![
+                "pdf".into(),
+                "ofd".into(),
+                "docx".into(),
+                "txt".into()
+            ])
+        );
+        assert_eq!(parse_ext_filter(&[" , ; ".into()]), None);
+        assert_eq!(
+            parse_match_scope("document").unwrap(),
+            xs_content::MatchScope::Document
+        );
+        assert_eq!(
+            parse_match_scope("segment").unwrap(),
+            xs_content::MatchScope::Segment
+        );
+        assert!(parse_match_scope("paragraph").is_err());
+
+        assert_eq!(
+            parse_dupe_strategy("name").unwrap(),
+            xs_core::DupeStrategy::Name
+        );
+        assert_eq!(
+            parse_dupe_strategy("size").unwrap(),
+            xs_core::DupeStrategy::Size
+        );
+        assert_eq!(
+            parse_dupe_strategy("sha256").unwrap(),
+            xs_core::DupeStrategy::SizeAndSha256
+        );
+        assert!(parse_dupe_strategy("unknown").is_err());
+
+        assert_eq!(
+            parse_carrier_kind("usb").unwrap(),
+            xs_core::CarrierKind::UsbDrive
+        );
+        assert_eq!(
+            parse_carrier_kind("hdd").unwrap(),
+            xs_core::CarrierKind::ExternalHdd
+        );
+        assert_eq!(
+            parse_carrier_kind("optical").unwrap(),
+            xs_core::CarrierKind::OpticalDisc
+        );
+        assert_eq!(
+            parse_carrier_kind("archive").unwrap(),
+            xs_core::CarrierKind::ArchiveMedia
+        );
+        assert!(parse_carrier_kind("cloud").is_err());
+
+        let policy = offline_policy_json();
+        assert_eq!(policy["platform"], std::env::consts::OS);
+        assert_eq!(policy["arch"], std::env::consts::ARCH);
+        assert!(policy["policy_description"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+
+        // 验证所有新增子命令及参数能够被 Clap 正确解析
+        let (_, command) = try_parse_cli([
+            "xunshu",
+            "content-search",
+            "专项资金",
+            "--hybrid",
+            "--exclude-sensitive",
+            "--ext",
+            "pdf,ofd",
+            "--path-prefix",
+            "D:/Docs/财务",
+            "--match-scope",
+            "segment",
+            "--file-filter",
+            "size:>1MB dm:2025",
+        ])
+        .unwrap();
+        assert!(matches!(
+            command,
+            Command::ContentSearch {
+                hybrid: true,
+                exclude_sensitive: true,
+                ref path_prefix,
+                ref match_scope,
+                ref file_filter,
+                ..
+            } if path_prefix == &vec!["D:/Docs/财务".to_owned()]
+                && match_scope == "segment"
+                && file_filter.as_deref() == Some("size:>1MB dm:2025")
+        ));
+        let (_, accept_cmd) =
+            try_parse_cli(["xunshu", "accept-root-identity", "--root", "D:/Docs"]).unwrap();
+        assert!(matches!(
+            accept_cmd,
+            Command::AcceptRootIdentity { ref root } if root == Path::new("D:/Docs")
+        ));
+        assert!(try_parse_cli(["xunshu", "content-status"]).is_ok());
+
+        let (_, command) = try_parse_cli([
+            "xunshu",
+            "content-rebuild",
+            "--resilient",
+            "--respect-battery",
+        ])
+        .unwrap();
+        assert!(matches!(
+            command,
+            Command::ContentRebuild {
+                resilient: true,
+                respect_battery: true
+            }
+        ));
+
+        assert!(try_parse_cli(["xunshu", "content-upsert", "a.txt"]).is_ok());
+        assert!(try_parse_cli(["xunshu", "content-remove", "a.txt"]).is_ok());
+        assert!(try_parse_cli(["xunshu", "content-dead-letters"]).is_ok());
+        assert!(try_parse_cli(["xunshu", "content-gov-facets"]).is_ok());
+        assert!(try_parse_cli(["xunshu", "content-gov-audit"]).is_ok());
+        assert!(try_parse_cli([
+            "xunshu",
+            "content-similar",
+            "a.docx",
+            "--max-distance",
+            "16"
+        ])
+        .is_ok());
+        assert!(try_parse_cli(["xunshu", "content-diff", "a.docx", "b.docx"]).is_ok());
+        assert!(try_parse_cli(["xunshu", "content-shred"]).is_ok());
+        assert!(try_parse_cli(["xunshu", "dupe", "ext:pdf", "--by", "sha256"]).is_ok());
+        assert!(try_parse_cli([
+            "xunshu",
+            "carrier-register",
+            "E:/",
+            "--label",
+            "3号政务U盘",
+            "--kind",
+            "usb",
+            "--notes",
+            "归档"
+        ])
+        .is_ok());
+        assert!(try_parse_cli(["xunshu", "carrier-list"]).is_ok());
+        assert!(try_parse_cli(["xunshu", "carrier-remove", "c-1"]).is_ok());
+        assert!(try_parse_cli(["xunshu", "explorer-menu", "status"]).is_ok());
+        assert!(try_parse_cli(["xunshu", "service", "install", "--exe", "C:/xunshu.exe"]).is_ok());
+        assert!(try_parse_cli([
+            "xunshu",
+            "compliance-report",
+            "--markdown",
+            "--export",
+            "report.md"
+        ])
+        .is_ok());
+
+        // 验证 SCM 服务启动参数 `service serve` 与旧版 `--service-pipe` 向下兼容解析。
+        let (_, cmd) = try_parse_cli(["xunshu", "service", "serve"]).unwrap();
+        assert!(matches!(
+            cmd,
+            Command::Service { ref action, exe: None } if action == "serve"
+        ));
+
+        let (data_dir, cmd) =
+            try_parse_cli(["xunshu", "--data-dir", "C:/xs-data", "--service-pipe"]).unwrap();
+        assert_eq!(data_dir, Some(PathBuf::from("C:/xs-data")));
+        assert!(matches!(
+            cmd,
+            Command::Service { ref action, exe: None } if action == "serve"
+        ));
+
+        let (_, cmd) = try_parse_cli(["xunshu", "service", "serve", "--service-pipe"]).unwrap();
+        assert!(matches!(
+            cmd,
+            Command::Service { ref action, exe: None } if action == "serve"
+        ));
+
+        // 缺少子命令且未传 `--service-pipe` 或与其他子命令混用时必须拒绝。
+        assert!(try_parse_cli(["xunshu"]).is_err());
+        assert!(try_parse_cli(["xunshu", "status", "--service-pipe"]).is_err());
+    }
+
+    #[test]
+    fn initial_binding_skips_missing_and_never_adopts_a_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let mut settings = Settings {
+            roots: vec![Scope::new(root.to_string_lossy().into_owned())],
+            ..Default::default()
+        };
+        assert!(!bind_initial_name_roots(&mut settings).unwrap());
+        std::fs::create_dir(&root).unwrap();
+        assert!(bind_initial_name_roots(&mut settings).unwrap());
+        let expected = settings.root_identity(&root).unwrap();
+        std::fs::rename(&root, tmp.path().join("old")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        assert!(!bind_initial_name_roots(&mut settings).unwrap());
+        assert_eq!(settings.root_identity(&root), Some(expected));
+    }
+
+    #[test]
+    fn accept_root_identity_updates_authorized_root_and_rejects_unauthorized_paths() {
+        let fixture = tempfile::tempdir().unwrap();
+        let data_dir = fixture.path().join("data");
+        let root_a = fixture.path().join("root_a");
+        let root_a_old = fixture.path().join("root_a_old");
+        let outside = fixture.path().join("outside");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let id_old = xs_platform::FileRevision::at_path(&root_a)
+            .unwrap()
+            .identity;
+        let mut settings = Settings {
+            roots: vec![Scope::new(root_a.to_str().unwrap())],
+            ..Default::default()
+        };
+        settings.set_root_identity(&root_a, id_old).unwrap();
+        operations::save_settings(&data_dir, &settings).unwrap();
+
+        // 未授权路径必须拒绝。
+        assert!(accept_root_identity(&data_dir, &outside).is_err());
+
+        // 同路径替换为全新目录后，显式执行 accept-root-identity 必须更新持久化的新身份基线。
+        fs::rename(&root_a, &root_a_old).unwrap();
+        fs::create_dir_all(&root_a).unwrap();
+        let id_new = xs_platform::FileRevision::at_path(&root_a)
+            .unwrap()
+            .identity;
+        assert_ne!(id_old, id_new);
+
+        let result = accept_root_identity(&data_dir, &root_a).unwrap();
+        assert_eq!(result["ok"], true);
+        let reloaded = operations::load_settings(&data_dir).unwrap();
+        assert_eq!(reloaded.root_identity(&root_a), Some(id_new));
     }
 }

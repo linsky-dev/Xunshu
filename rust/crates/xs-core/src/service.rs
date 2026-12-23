@@ -99,7 +99,13 @@ pub fn serve(dir: &Path, mut input: impl BufRead, mut output: impl Write) -> Res
                                 }
                                 let current = index.as_ref().unwrap();
                                 operations::validate_index_scope(current, &settings)?;
-                                let response = current.search(&query, &options, None)?;
+                                let response = operations::search_verified_page(
+                                    dir,
+                                    &settings,
+                                    &options,
+                                    None,
+                                    |options| current.search(&query, options, None),
+                                )?;
                                 operations::validate_index_scope(
                                     current,
                                     &operations::load_settings(dir)?,

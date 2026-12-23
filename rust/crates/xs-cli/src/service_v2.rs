@@ -52,52 +52,148 @@ struct Resident {
     loaded: Option<Index>,
 }
 
+#[derive(Debug)]
+struct GenerationChanged;
+
+impl std::fmt::Display for GenerationChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("索引已更新，请重试查询")
+    }
+}
+impl std::error::Error for GenerationChanged {}
+
 impl Resident {
     fn search(
         &mut self,
+        request_id: u64,
         query: &str,
         options: &SearchOptions,
         preview: bool,
         cancel: &AtomicBool,
         mut emit: impl FnMut(&str, SearchResponse) -> Result<()>,
     ) -> Result<()> {
+        // 并发提交后从新代次重新搜索，复用原始截止时间，避免要求用户重新输入。
+        let started = std::time::Instant::now();
+        let mut next = options.clone();
+        for attempt in 0..=3 {
+            let result = self.search_once(
+                request_id,
+                query,
+                &next,
+                preview && attempt == 0,
+                cancel,
+                &mut emit,
+            );
+            if !result
+                .as_ref()
+                .is_err_and(|err| err.is::<GenerationChanged>())
+                || cancel.load(Ordering::Relaxed)
+                || attempt == 3
+            {
+                return result;
+            }
+            next.time_budget_ms = options
+                .time_budget_ms
+                .saturating_sub(started.elapsed().as_millis() as u64);
+            if next.time_budget_ms == 0 {
+                return result;
+            }
+        }
+        Err(GenerationChanged.into())
+    }
+
+    fn search_once(
+        &mut self,
+        request_id: u64,
+        query: &str,
+        options: &SearchOptions,
+        preview: bool,
+        cancel: &AtomicBool,
+        mut emit: impl FnMut(&str, SearchResponse) -> Result<()>,
+    ) -> Result<()> {
+        let trace_started_ms = crate::trace::enabled().then(xs_platform::monotonic_ms);
         let generation = self
             .store
             .current_generation()?
             .context("还没有文件名索引")?;
-        if self
+        let reloaded = self
             .loaded
             .as_ref()
-            .is_none_or(|index| index.generation() != generation)
-        {
+            .is_none_or(|index| index.generation() != generation);
+        if reloaded {
             self.loaded = Some(self.store.load()?);
         }
         let index = self.loaded.as_ref().context("文件名索引未加载")?;
-        let current = || -> Result<()> {
+        let current = || -> Result<_> {
             ensure!(!cancel.load(Ordering::Relaxed), "查询已取消");
-            operations::validate_index_scope(index, &operations::load_settings(&self.dir)?)?;
-            ensure!(
-                self.store.current_generation()? == Some(index.generation()),
-                "索引已更新，请重试查询"
-            );
-            Ok(())
+            let settings = operations::load_settings(&self.dir)?;
+            operations::validate_index_scope(index, &settings)?;
+            if self.store.current_generation()? != Some(index.generation()) {
+                return Err(GenerationChanged.into());
+            }
+            Ok(settings)
         };
-        current()?;
+        let settings = current()?;
         if preview && options.offset == 0 {
             let preview_options = SearchOptions {
                 time_budget_ms: 8,
                 ..options.clone()
             };
-            let first = index.search_preview(query, &preview_options, Some(cancel))?;
+            let first = operations::search_verified_page(
+                &self.dir,
+                &settings,
+                &preview_options,
+                Some(cancel),
+                |options| index.search_preview(query, options, Some(cancel)),
+            )?;
             current()?;
-            if first.complete {
-                return emit("final", first);
+            // 零命中仍需执行普通查询的分隔符和数字顺序容错。
+            if first.complete && first.total > 0 {
+                let total = first.total;
+                let gen = index.generation();
+                emit("final", first)?;
+                if let Some(started_ms) = trace_started_ms {
+                    let now_ms = xs_platform::monotonic_ms();
+                    crate::trace::record(
+                        request_id,
+                        "query_visible",
+                        "name",
+                        total,
+                        now_ms,
+                        Some(now_ms.saturating_sub(started_ms)),
+                        Some(gen),
+                    );
+                }
+                return Ok(());
             }
-            emit("preview", first)?;
+            if !first.complete {
+                emit("preview", first)?;
+            }
         }
-        let response = index.search(query, options, Some(cancel))?;
+        let response = operations::search_verified_page(
+            &self.dir,
+            &settings,
+            options,
+            Some(cancel),
+            |options| index.search(query, options, Some(cancel)),
+        )?;
         current()?;
-        emit("final", response)
+        let total = response.total;
+        let gen = index.generation();
+        emit("final", response)?;
+        if let Some(started_ms) = trace_started_ms.filter(|_| reloaded || total > 0) {
+            let now_ms = xs_platform::monotonic_ms();
+            crate::trace::record(
+                request_id,
+                "query_visible",
+                "name",
+                total,
+                now_ms,
+                Some(now_ms.saturating_sub(started_ms)),
+                Some(gen),
+            );
+        }
+        Ok(())
     }
 }
 
@@ -188,7 +284,7 @@ pub(crate) fn serve(
                     let task_resident = resident.clone();
                     let handle = thread::Builder::new().name("xunshu-search".into()).spawn(move || {
                         let mut resident = task_resident.lock().map_err(|_| anyhow::anyhow!("服务状态已失效"))?;
-                        let result = resident.search(&query, &options, preview, &task_cancel, |phase, response| {
+                        let result = resident.search(id, &query, &options, preview, &task_cancel, |phase, response| {
                             send(&task_output, &json!({"id":id,"ok":true,"phase":phase,"result":response}))
                         });
                         if let Err(error) = result {

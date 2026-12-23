@@ -18,14 +18,60 @@ pub struct VolumeCapability {
     pub reason: String,
 }
 
-/// Suggestions only. Neither discovery nor these suggestions initiate a scan.
+#[cfg(windows)]
+fn known_folder(name: &str) -> Option<PathBuf> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{
+        FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, SHGetKnownFolderPath,
+        KF_FLAG_DONT_VERIFY,
+    };
+    let id = match name {
+        "Desktop" => FOLDERID_Desktop,
+        "Documents" => FOLDERID_Documents,
+        "Downloads" => FOLDERID_Downloads,
+        _ => return None,
+    };
+    // 仅查询当前用户的重定向位置，不要求系统创建或探测目标。
+    let mut ptr = std::ptr::null_mut();
+    unsafe {
+        let status = SHGetKnownFolderPath(
+            &id,
+            KF_FLAG_DONT_VERIFY as u32,
+            std::ptr::null_mut(),
+            &mut ptr,
+        );
+        if ptr.is_null() {
+            return None;
+        }
+        // 成功时系统提供以零结束的 UTF-16 字符串。失败时也应释放非空返回值。
+        let result = (status >= 0)
+            .then(|| {
+                let mut len = 0;
+                while *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                String::from_utf16(std::slice::from_raw_parts(ptr, len))
+                    .ok()
+                    .map(PathBuf::from)
+            })
+            .flatten();
+        CoTaskMemFree(ptr.cast());
+        result
+    }
+}
+
+/// 仅建议目录，实际扫描始终使用已获授权的范围。
 pub fn suggested_roots() -> Vec<Scope> {
     let base = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
-    let Some(base) = base else { return Vec::new() };
     ["Desktop", "Documents", "Downloads"]
         .into_iter()
         .filter_map(|name| {
-            let p = PathBuf::from(&base).join(name);
+            #[cfg(windows)]
+            let redirected = known_folder(name);
+            #[cfg(not(windows))]
+            let redirected: Option<PathBuf> = None;
+            let p = redirected.or_else(|| base.as_ref().map(|b| PathBuf::from(b).join(name)))?;
+            let p = crate::local::normalize_path(&p).ok()?;
             // Do not probe these directories: displaying a suggestion must not follow a link.
             p.to_str().map(|s| Scope::new(s.to_owned()))
         })

@@ -10,7 +10,6 @@ import json
 import pathlib
 import re
 import shutil
-import subprocess
 import tomllib
 
 
@@ -29,9 +28,8 @@ def main():
         if package["source"] is None:
             continue
         root = pathlib.Path(package["manifest_path"]).parent
-        files = subprocess.check_output(
-            ["rg", "--files", "--hidden", "--no-ignore", str(root)], text=True
-        ).splitlines()
+        # 离线构建机不一定装有 rg，直接枚举已解包的锁定依赖。
+        files = root.rglob("*")
         candidates = {
             pathlib.Path(p) for p in files
             if (re.search(r"license|licence|copying|copyright|notice|^ofl(?:\.|$)|^ufl(?:\.|$)|^unlicense$", pathlib.Path(p).name, re.I)

@@ -42,6 +42,82 @@ impl FileRevision {
     }
 }
 
+/// 返回文件的 NTFS ChangeTime（Windows，经 `GetFileInformationByHandleEx(FileBasicInfo)` 转为 Unix 100ns ticks）
+/// 或 Unix ctime（100ns ticks）；即使文件同长度原地覆写且恢复 mtime，该值仍会推进。
+///
+/// 实现说明：
+/// - Windows 仅申请 `FILE_READ_ATTRIBUTES` (`0x80`)、全共享 `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`
+///   并携带 `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`，兼容文件与目录且避免锁冲突、不跟随链接；
+/// - Windows `FILETIME` 起点为 1601-01-01，减去 `116_444_736_000_000_000_i64` 转为 Unix 100ns ticks（为负则返回 `None`）；
+/// - 不修改 [`FileRevision`] 的任何序列化字段，保持与历史索引库 100% 兼容。
+pub fn file_change_time_ticks(path: &Path) -> Option<i64> {
+    change_time_imp::file_change_time_ticks(path)
+}
+
+#[cfg(windows)]
+mod change_time_imp {
+    use std::fs::OpenOptions;
+    use std::mem::{size_of, MaybeUninit};
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use std::path::Path;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+
+    /// Windows FILETIME（1601-01-01）与 Unix 纪元（1970-01-01）之间相差的 100ns ticks 数。
+    const WINDOWS_TO_UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+
+    pub(super) fn file_change_time_ticks(path: &Path) -> Option<i64> {
+        let file = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?;
+        let mut basic = MaybeUninit::<FILE_BASIC_INFO>::uninit();
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                basic.as_mut_ptr().cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        } == 0
+        {
+            return None;
+        }
+        let basic = unsafe { basic.assume_init() };
+        let unix_ticks = basic.ChangeTime.checked_sub(WINDOWS_TO_UNIX_EPOCH_TICKS)?;
+        (unix_ticks >= 0).then_some(unix_ticks)
+    }
+}
+
+#[cfg(unix)]
+mod change_time_imp {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    pub(super) fn file_change_time_ticks(path: &Path) -> Option<i64> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        let ticks = meta
+            .ctime()
+            .checked_mul(10_000_000)?
+            .checked_add(meta.ctime_nsec() / 100)?;
+        (ticks >= 0).then_some(ticks)
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+mod change_time_imp {
+    use std::path::Path;
+
+    pub(super) fn file_change_time_ticks(_path: &Path) -> Option<i64> {
+        None
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) mod imp {
     use super::*;
@@ -196,5 +272,114 @@ mod imp {
         Err(crate::PlatformError::InvalidPath(
             "当前平台不提供本地文件对象身份".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "xs-revision-{tag}-{}-{}-{stamp}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn file_change_time_ticks_supports_file_dir_missing_and_preserves_revision_schema() {
+        let dir = TempDir::new("change-time");
+        let file = dir.0.join("sample.txt");
+        fs::write(&file, b"initial-payload").unwrap();
+
+        let dir_ticks = file_change_time_ticks(&dir.0).expect("目录应可读取 ChangeTime/ctime");
+        assert!(dir_ticks > 0);
+        assert_eq!(file_change_time_ticks(&dir.0.join("nonexistent.txt")), None);
+
+        let rev = FileRevision::at_path(&file).unwrap();
+        let file_ticks = file_change_time_ticks(&file).expect("文件应可读取 ChangeTime/ctime");
+        let rev_ticks = rev
+            .changed
+            .seconds
+            .saturating_mul(10_000_000)
+            .saturating_add((rev.changed.nanoseconds / 100) as i64);
+        assert_eq!(
+            file_ticks, rev_ticks,
+            "file_change_time_ticks 必须与 FileRevision.changed 精确一致"
+        );
+
+        // 严格回归 FileRevision 序列化字段，保证 R26 旧库零兼容破坏。
+        let encoded = serde_json::to_value(rev).unwrap();
+        let obj = encoded.as_object().unwrap();
+        assert_eq!(obj.len(), 4);
+        assert!(obj.contains_key("identity"));
+        assert!(obj.contains_key("size"));
+        assert!(obj.contains_key("modified"));
+        assert!(obj.contains_key("changed"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_change_time_ticks_advances_on_same_length_fixed_mtime_overwrite_and_avoids_lock_conflict(
+    ) {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = TempDir::new("ntfs-overwrite");
+        let file = dir.0.join("fixed_mtime.txt");
+        fs::write(&file, vec![b'A'; 4096]).unwrap();
+
+        let original_modified = fs::metadata(&file).unwrap().modified().unwrap();
+        let before_ticks = file_change_time_ticks(&file).expect("初始 ChangeTime 应可读");
+
+        // 模拟独占句柄锁住数据读取：FILE_READ_ATTRIBUTES + 全共享仍可无冲突查询 ChangeTime。
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        assert_eq!(
+            file_change_time_ticks(&file),
+            Some(before_ticks),
+            "独占数据锁下仅申请 FILE_READ_ATTRIBUTES 不得发生共享冲突"
+        );
+        drop(locked);
+
+        // 停顿确保 NTFS 时钟推进，然后同长度原地覆写并恢复旧 mtime。
+        std::thread::sleep(Duration::from_millis(30));
+        {
+            let mut handle = fs::OpenOptions::new().write(true).open(&file).unwrap();
+            handle.write_all(&vec![b'B'; 4096]).unwrap();
+            handle.set_modified(original_modified).unwrap();
+        }
+        assert_eq!(fs::metadata(&file).unwrap().len(), 4096);
+        let after_ticks = file_change_time_ticks(&file).expect("覆写后 ChangeTime 应可读");
+        assert!(
+            after_ticks > before_ticks,
+            "同长度原地覆写并恢复旧 mtime 后 NTFS ChangeTime 必须推进: before={before_ticks}, after={after_ticks}"
+        );
     }
 }

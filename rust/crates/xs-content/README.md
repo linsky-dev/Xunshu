@@ -1,9 +1,9 @@
 # 寻枢本地正文索引
 
-正文收录使用独立授权范围。保存 `content_enabled: true` 及明确的 `content_roots` 后，运行 `xunshu content-rebuild`，再运行 `xunshu content-search <查询>`。数据目录从收录范围中硬排除。默认关闭 OCR 和语义，可分别启用 `ocr_enabled`、`semantic_enabled`，再重建正文库。安装资源目录由工作进程位置决定。资源缺失或校验失败时提示修复。
+正文收录使用独立授权范围。保存 `content_enabled: true` 及明确的 `content_roots` 后，运行 `xunshu content-rebuild`，再运行 `xunshu content-search <查询>`。数据目录从收录范围中排除。已有库保持原有 OCR 设置。仅开启 OCR 且收录范围与语义设置保持一致时，原有正文在后台分批回填期间仍可查。语义设置变更后按新策略重建。安装资源目录由工作进程位置决定，使用前会校验所需资源。
 
 - 普通正文支持 UTF-8、带 BOM 的 UTF-16、GB18030，以及 TXT、Markdown、HTML、DOCX、XLSX、PPTX、ODT、ODS、ODP 和 PDF 文字层。抽取忽略 HTML 脚本和外部资源，Office 公式按字面与已有缓存值收录。结果定位包括段落、幻灯片、PDF 页码、工作表及 A1 地址。
-- OCR 支持 PNG、JPEG、TIFF、WebP，以及文字层为空、含直接嵌入 JPEG 或 8 位灰度/RGB 图像的 PDF 页。返回图片像素坐标。普通 PDF 文字层优先使用现成文字。带页面渲染才能还原的图形、嵌套图像及其他图像编码未纳入此抽取路径。
+- OCR 使用随安装包提供的 PaddleOCR PP-OCRv5 检测和识别模型离线处理 PNG、JPEG、TIFF、WebP、PDF 和 OFD。正文抽取优先保留原生文字，识别扫描页或含大幅图像的混合页，补入命中位置并去除重复行。随包 PDFium 可渲染页面再识别。缺少 PDFium 时，备用解析器读取支持的嵌入图像。装饰图过滤使用尺寸阈值，低质量扫描、罕见编码和复杂版式仍可能部分收录。
 - 关键词查询使用 SQLite FTS5 和 BM25，按文档去重。中文连续词保留字符顺序，空格分隔的多组词需同时命中。语义查询对每个分窗向量计算得分，每个文档取最高分，再做全局分页。启用语义并重建后，通过 `ContentReader::search_mode(..., SearchMode::Semantic, ...)` 或常驻查询协议 `mode: "semantic"` 使用。
 - `indexed_total` 表示当前索引快照里的命中文档数。查询前后校验设置文件和正文库代次，展示前用 `validate_response` 再校验范围及文件对象版本。分页里的旧文件会被省略并计入 `omitted_stale`。
 

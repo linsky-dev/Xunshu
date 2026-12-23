@@ -75,36 +75,93 @@ pub(crate) fn normalize_path(path: &Path) -> Result<PathBuf> {
     }
     #[cfg(windows)]
     {
-        // NT device names and alternate data streams can change path semantics.
         for part in clean.components() {
             if let Component::Normal(name) = part {
-                let value = name
-                    .to_str()
-                    .ok_or_else(|| PlatformError::InvalidPath("Invalid UTF-16 path".into()))?;
-                let stem = value.split('.').next().unwrap_or("").to_ascii_uppercase();
-                if value.contains(':')
-                    || value.ends_with('.')
-                    || value.ends_with(' ')
-                    || matches!(
-                        stem.as_str(),
-                        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-                    )
-                    || (stem.len() == 4
-                        && (stem.starts_with("COM") || stem.starts_with("LPT"))
-                        && stem.as_bytes()[3].is_ascii_digit())
-                {
-                    return Err(PlatformError::InvalidPath("Windows device names, alternate streams and ambiguous trailing characters are forbidden".into()));
-                }
+                validate_windows_component(name)?;
             }
         }
     }
     Ok(clean)
 }
 
+#[cfg(windows)]
+fn validate_windows_component(name: &std::ffi::OsStr) -> Result<()> {
+    let value = name
+        .to_str()
+        .ok_or_else(|| PlatformError::InvalidPath("Invalid UTF-16 path".into()))?;
+    let stem = value.split('.').next().unwrap_or("");
+    let reserved = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device));
+    let numbered_device = stem.get(..3).is_some_and(|first| {
+        (first.eq_ignore_ascii_case("COM") || first.eq_ignore_ascii_case("LPT"))
+            && stem.get(3..).is_some_and(|suffix| {
+                matches!(suffix, "¹" | "²" | "³")
+                    || (suffix.len() == 1 && suffix.as_bytes()[0].is_ascii_digit())
+            })
+    });
+    if value.is_empty()
+        || value.contains([':', '\\', '/', '\0'])
+        || value.ends_with(['.', ' '])
+        || reserved
+        || numbered_device
+    {
+        return Err(PlatformError::InvalidPath(
+            "Windows device names, alternate streams and ambiguous trailing characters are forbidden"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// A point-in-time validation for consumers. Scanner and settings I/O additionally
 /// retain directory descriptors/handles while operating, to avoid link-swap races.
 pub fn validate_local_path(path: &Path, allow_missing: bool) -> Result<()> {
     imp::validate(path, allow_missing)
+}
+
+/// 在同一页内复用相邻命中的父目录句柄。只探测存在性，不授予读取或删除权限。
+#[derive(Default)]
+pub struct LocalPageProbe {
+    #[cfg(windows)]
+    parent: Option<(std::path::PathBuf, imp::Guard)>,
+}
+
+impl LocalPageProbe {
+    pub fn check(&mut self, path: &Path) -> Result<()> {
+        #[cfg(windows)]
+        {
+            let normalized = normalize_path(path)?;
+            if let Some(parent) = normalized.parent() {
+                if self.parent.as_ref().is_none_or(|(old, _)| old != parent) {
+                    // 对正在使用的目录保留写共享。父链只禁止重命名/删除，
+                    // 从而可以安全探测末级名称，同时减少日常写入的锁冲突。
+                    self.parent = None;
+                    self.parent = Some((parent.to_owned(), imp::probe_guard(parent)?));
+                }
+                return imp::open_probe_child(&normalized).map(|_| ());
+            }
+        }
+        validate_local_path(path, false)
+    }
+
+    /// 查询专用的根身份校验：与候选路径一样允许日常共享写入。
+    /// 根和父链仍拒绝重解析点、非本地盘、身份变化。
+    pub fn root_identity(path: &Path) -> Result<crate::FileIdentity> {
+        #[cfg(windows)]
+        {
+            let guard = imp::probe_guard(path)?;
+            let file = guard
+                .handles
+                .last()
+                .ok_or_else(|| PlatformError::InvalidPath("无法取得收录根的安全句柄".into()))?;
+            Ok(crate::revision::imp::from_info(file, path, &imp::file_info(file, path)?)?.identity)
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(crate::FileRevision::at_path(path)?.identity)
+        }
+    }
 }
 
 pub fn create_local_dir_all(path: &Path) -> Result<()> {
@@ -135,6 +192,18 @@ pub fn publish_local_dir_new(staged: &Path, destination: &Path) -> Result<LocalW
 /// Opens a regular local file through a verified, pinned inode/handle.
 pub fn open_local_read(path: &Path) -> Result<std::fs::File> {
     imp::open_read(path)
+}
+
+/// 仅供可变的用户文档使用。调用方须复核文件修订，设置、程序和索引仍走严格读取。
+pub fn open_local_document(path: &Path) -> Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        imp::open_document(path)
+    }
+    #[cfg(not(windows))]
+    {
+        imp::open_read(path)
+    }
 }
 
 /// Creates a new read/write regular file under a verified, pinned local parent.
@@ -176,7 +245,19 @@ pub fn write_local_replace(
 /// Atomically writes under a verified local parent. The parent must already exist.
 /// overwrite=false is create-only. Inspect the returned durability outcome.
 pub fn atomic_write_local(path: &Path, bytes: &[u8], overwrite: bool) -> Result<LocalWriteOutcome> {
-    imp::write_stream(path, overwrite, |file| file.write_all(bytes))
+    imp::write_stream_with_durability(path, overwrite, true, |file| file.write_all(bytes))
+}
+
+/// 在已验证的本地父目录下原子落盘，允许按需关闭 `durable`（跳过 `sync_all` / 写穿 / 目录 fsync）。
+///
+/// 仅用于 `watch_status.json` 等高频状态心跳文件，保持同卷原子替换可见性同时避免周期性磁盘 fsync。
+pub fn atomic_write_local_with_durability(
+    path: &Path,
+    bytes: &[u8],
+    overwrite: bool,
+    durable: bool,
+) -> Result<LocalWriteOutcome> {
+    imp::write_stream_with_durability(path, overwrite, durable, |file| file.write_all(bytes))
 }
 
 pub(crate) fn read_local_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
@@ -705,11 +786,28 @@ pub(crate) mod imp {
         overwrite: bool,
         write: impl FnOnce(&mut File) -> std::io::Result<()>,
     ) -> Result<LocalWriteOutcome> {
-        write_stream_with_sync(path, overwrite, write, sync_parent)
+        write_stream_with_durability(path, overwrite, true, write)
+    }
+    pub fn write_stream_with_durability(
+        path: &Path,
+        overwrite: bool,
+        durable: bool,
+        write: impl FnOnce(&mut File) -> std::io::Result<()>,
+    ) -> Result<LocalWriteOutcome> {
+        write_stream_with_options(path, overwrite, durable, write, sync_parent)
     }
     fn write_stream_with_sync(
         path: &Path,
         overwrite: bool,
+        write: impl FnOnce(&mut File) -> std::io::Result<()>,
+        sync: impl FnOnce(&LocalNode) -> std::io::Result<()>,
+    ) -> Result<LocalWriteOutcome> {
+        write_stream_with_options(path, overwrite, true, write, sync)
+    }
+    fn write_stream_with_options(
+        path: &Path,
+        overwrite: bool,
+        durable: bool,
         write: impl FnOnce(&mut File) -> std::io::Result<()>,
         sync: impl FnOnce(&LocalNode) -> std::io::Result<()>,
     ) -> Result<LocalWriteOutcome> {
@@ -755,7 +853,9 @@ pub(crate) mod imp {
             present: true,
         };
         write(&mut file).map_err(|e| io_error(&path, e))?;
-        file.sync_all().map_err(|e| io_error(&path, e))?;
+        if durable {
+            file.sync_all().map_err(|e| io_error(&path, e))?;
+        }
         let status = if overwrite {
             unsafe {
                 libc::renameat(
@@ -788,7 +888,9 @@ pub(crate) mod imp {
                 "committed file; temporary-name cleanup failed: {e}"
             ));
         }
-        if let Err(e) = sync(&parent) {
+        if !durable {
+            warnings.push("已跳过 fsync（非持久原子替换）".into());
+        } else if let Err(e) = sync(&parent) {
             warnings.push(format!(
                 "file already committed at {}; parent directory sync failed, durability is unconfirmed: {e}",
                 path.display()
@@ -939,14 +1041,16 @@ pub(crate) mod imp {
     use std::fs::{File, OpenOptions};
     use std::io::Read;
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         FileDispositionInfo, FileRenameInfo, GetDriveTypeW, GetFileInformationByHandle,
         MoveFileExW, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-        FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
     pub(crate) struct Guard {
         pub handles: Vec<File>,
@@ -962,7 +1066,70 @@ pub(crate) mod imp {
         }
         Ok(unsafe { info.assume_init() })
     }
+
+    fn open_with_share(path: &Path, share: u32) -> Result<(File, BY_HANDLE_FILE_INFORMATION)> {
+        let file = OpenOptions::new()
+            .read(true)
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(share)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|error| io_error(path, error))?;
+        let info = file_info(&file, path)?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(PlatformError::InvalidPath(format!(
+                "Reparse point refused: {}",
+                path.display()
+            )));
+        }
+        Ok((file, info))
+    }
+
+    fn open_guarded(path: &Path) -> Result<(File, BY_HANDLE_FILE_INFORMATION)> {
+        open_with_share(path, FILE_SHARE_READ)
+    }
+
+    fn open_probe_parent(path: &Path) -> Result<(File, BY_HANDLE_FILE_INFORMATION)> {
+        let (file, info) = open_with_share(path, FILE_SHARE_READ | FILE_SHARE_WRITE)?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Err(io_error(
+                path,
+                std::io::Error::from(std::io::ErrorKind::NotADirectory),
+            ));
+        }
+        Ok((file, info))
+    }
+
+    pub(crate) fn open_probe_child(path: &Path) -> Result<(File, BY_HANDLE_FILE_INFORMATION)> {
+        open_with_share(path, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+    }
+
+    /// 扫描栈持有盘符根和全部父目录的无写入/删除共享句柄。
+    /// 因此这里只打开并检查刚枚举出的末级条目，复用其余父链的校验。
+    pub(crate) fn open_scanner_child(path: &Path) -> Result<(File, BY_HANDLE_FILE_INFORMATION)> {
+        let name = path
+            .file_name()
+            .ok_or_else(|| PlatformError::InvalidPath("扫描条目缺少文件名".into()))?;
+        if path.as_os_str().len() > 32768 {
+            return Err(PlatformError::InvalidPath("扫描路径超出长度限制".into()));
+        }
+        validate_windows_component(name)?;
+        open_guarded(path)
+    }
+
     pub(crate) fn guard(path: &Path, allow_missing: bool) -> Result<Guard> {
+        guard_with(path, allow_missing, open_guarded)
+    }
+
+    pub(crate) fn probe_guard(path: &Path) -> Result<Guard> {
+        guard_with(path, false, open_probe_parent)
+    }
+
+    fn guard_with(
+        path: &Path,
+        allow_missing: bool,
+        open: impl Fn(&Path) -> Result<(File, BY_HANDLE_FILE_INFORMATION)>,
+    ) -> Result<Guard> {
         let path = normalize_path(path)?;
         let prefix = path
             .components()
@@ -986,23 +1153,15 @@ pub(crate) mod imp {
             }
         }
         for part in paths {
-            let opened = OpenOptions::new()
-                .read(true)
-                .access_mode(FILE_READ_ATTRIBUTES)
-                .share_mode(FILE_SHARE_READ)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(&part);
-            let file = match opened {
-                Ok(f) => f,
-                Err(e) if allow_missing && e.kind() == std::io::ErrorKind::NotFound => break,
-                Err(e) => return Err(io_error(&part, e)),
+            let (file, _) = match open(&part) {
+                Ok(opened) => opened,
+                Err(PlatformError::Io { source, .. })
+                    if allow_missing && source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    break;
+                }
+                Err(error) => return Err(error),
             };
-            if file_info(&file, &part)?.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return Err(PlatformError::InvalidPath(format!(
-                    "Reparse point refused: {}",
-                    part.display()
-                )));
-            }
             handles.push(file);
         }
         Ok(Guard { handles })
@@ -1044,32 +1203,15 @@ pub(crate) mod imp {
     pub fn open_read(path: &Path) -> Result<File> {
         // Ancestors remain locked against mutation until the content handle opens.
         // The returned file itself denies sharing for writes/deletes and is pinned.
-        let held = guard(path, false)?;
-        let metadata = held
-            .handles
-            .last()
-            .ok_or_else(|| PlatformError::InvalidPath("No verified file handle".into()))?;
-        const RECALL_MASK: u32 = FILE_ATTRIBUTE_OFFLINE
-            | FILE_ATTRIBUTE_RECALL_ON_OPEN
-            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
-        if file_info(metadata, path)?.dwFileAttributes & (RECALL_MASK | FILE_ATTRIBUTE_DIRECTORY)
-            != 0
-        {
-            return Err(PlatformError::InvalidPath(
-                "Offline placeholder or directory refused".into(),
-            ));
-        }
+        let _guard = guard(path, false)?;
         let file = OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
             .map_err(|e| io_error(path, e))?;
         let info = file_info(&file, path)?;
-        if info.dwFileAttributes
-            & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY | RECALL_MASK)
-            != 0
-        {
+        if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | 0x10) != 0 {
             return Err(PlatformError::InvalidPath("Regular file required".into()));
         }
         Ok(file)
@@ -1119,6 +1261,17 @@ pub(crate) mod imp {
             ));
         }
         Ok(file)
+    }
+    pub fn open_document(path: &Path) -> Result<File> {
+        // 固定父目录，拒绝重解析点，允许编辑器并行写入和原子替换文件。
+        let (path, _parent) = pinned_parent(path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)
+            .map_err(|e| io_error(&path, e))?;
+        regular(file, &path)
     }
     pub fn create_new(path: &Path) -> Result<File> {
         let (path, _parent) = pinned_parent(path)?;
@@ -1236,9 +1389,57 @@ pub(crate) mod imp {
         }
     }
     static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// Windows 原子替换遇到瞬态访问/共享冲突（os error 5/32/33）时的有界退避间隔。
+    /// 共最多尝试 6 次（首试 + 5 次退避，总退避约 150ms），避免微秒级并发只读句柄触发误失败，
+    /// 同时在持续独占占用时及时返回原始 I/O 错误供上层进入可观测恢复流程。
+    const TRANSIENT_REPLACE_BACKOFF_MS: [u64; 5] = [10, 20, 30, 40, 50];
+
+    fn is_transient_replace_error(error: &std::io::Error) -> bool {
+        error.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(
+                error.raw_os_error(),
+                Some(code)
+                    if code == ERROR_ACCESS_DENIED as i32
+                        || code == ERROR_SHARING_VIOLATION as i32
+                        || code == ERROR_LOCK_VIOLATION as i32
+            )
+    }
+
+    fn retry_transient_replace<F>(mut attempt: F) -> std::io::Result<()>
+    where
+        F: FnMut() -> std::io::Result<()>,
+    {
+        let mut step = 0usize;
+        loop {
+            match attempt() {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if is_transient_replace_error(&error)
+                        && step < TRANSIENT_REPLACE_BACKOFF_MS.len() =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        TRANSIENT_REPLACE_BACKOFF_MS[step],
+                    ));
+                    step += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     pub fn write_stream(
         path: &Path,
         overwrite: bool,
+        write: impl FnOnce(&mut File) -> std::io::Result<()>,
+    ) -> Result<LocalWriteOutcome> {
+        write_stream_with_durability(path, overwrite, true, write)
+    }
+
+    pub fn write_stream_with_durability(
+        path: &Path,
+        overwrite: bool,
+        durable: bool,
         write: impl FnOnce(&mut File) -> std::io::Result<()>,
     ) -> Result<LocalWriteOutcome> {
         let (path, _parent) = pinned_parent(path)?;
@@ -1283,21 +1484,236 @@ pub(crate) mod imp {
         };
         let file = temp.file.as_mut().expect("temporary file");
         write(file).map_err(|e| io_error(&path, e))?;
-        file.sync_all().map_err(|e| io_error(&path, e))?;
+        if durable {
+            file.sync_all().map_err(|e| io_error(&path, e))?;
+        }
         drop(temp.file.take());
-        let flags = MOVEFILE_WRITE_THROUGH
+        let flags = (if durable { MOVEFILE_WRITE_THROUGH } else { 0 })
             | if overwrite {
                 MOVEFILE_REPLACE_EXISTING
             } else {
                 0
             };
-        if unsafe { MoveFileExW(wide(&temp.path)?.as_ptr(), wide(&path)?.as_ptr(), flags) } == 0 {
-            return Err(io_error(&path, std::io::Error::last_os_error()));
-        }
-        // MoveFileExW with WRITE_THROUGH reported success. No post-commit
-        // rollback is attempted, and the published name is never cleaned up.
+        let src_wide = wide(&temp.path)?;
+        let dst_wide = wide(&path)?;
+        retry_transient_replace(|| {
+            if unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), flags) } == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        })
+        .map_err(|e| io_error(&path, e))?;
+        // MoveFileExW reported success. No post-commit rollback is attempted,
+        // and the published name is never cleaned up.
         temp.present = false;
-        Ok(LocalWriteOutcome::Durable)
+        if durable {
+            Ok(LocalWriteOutcome::Durable)
+        } else {
+            Ok(LocalWriteOutcome::Committed {
+                warning: "已跳过 fsync（非持久原子替换）".into(),
+            })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::fs;
+        use std::sync::{Arc, Barrier};
+        use std::time::{Duration, Instant};
+
+        struct Fixture(PathBuf);
+
+        impl Fixture {
+            fn new(tag: &str) -> Self {
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                let path = std::env::temp_dir().join(format!(
+                    "xs-local-win-{tag}-{}-{stamp}-{}",
+                    std::process::id(),
+                    NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                ));
+                create_dirs(&path).unwrap();
+                Self(path)
+            }
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        #[test]
+        fn name_page_probe_survives_shared_directory_and_file_writes() {
+            use windows_sys::Win32::Storage::FileSystem::FILE_ADD_FILE;
+
+            let fixture = Fixture::new("name-probe");
+            let parent = fixture.0.join("部门");
+            fs::create_dir(&parent).unwrap();
+            let live = parent.join("文件.txt");
+            let absent = parent.join("旧文件.txt");
+            fs::write(&live, b"initial").unwrap();
+            let identity = crate::FileRevision::at_path(&parent).unwrap().identity;
+            let directory_writer = OpenOptions::new()
+                .access_mode(FILE_ADD_FILE)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&parent)
+                .unwrap();
+            let writer = OpenOptions::new()
+                .write(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .open(&live)
+                .unwrap();
+            assert_eq!(LocalPageProbe::root_identity(&parent).unwrap(), identity);
+            let mut probe = LocalPageProbe::default();
+            probe.check(&live).unwrap();
+            assert!(matches!(
+                probe.check(&absent),
+                Err(PlatformError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound
+            ));
+            fs::write(parent.join("正在保存.txt"), b"ok").unwrap();
+            drop((probe, writer, directory_writer));
+        }
+
+        #[test]
+        fn document_reader_allows_editor_save_and_replace_but_strict_reader_does_not() {
+            let dir = Fixture::new("editor");
+            let path = dir.0.join("通知.txt");
+            fs::write(&path, "初稿").unwrap();
+            let handle = open_document(&path).unwrap();
+            let revision = crate::FileRevision::from_file(&handle).unwrap();
+            fs::write(&path, "修订后的正文").unwrap();
+            assert_ne!(crate::FileRevision::from_file(&handle).unwrap(), revision);
+            let staged = dir.0.join("暂存.txt");
+            fs::write(&staged, "替换").unwrap();
+            fs::rename(&staged, &path).unwrap();
+            assert_ne!(
+                crate::FileRevision::at_path(&path).unwrap().identity,
+                revision.identity
+            );
+            drop(handle);
+            let _strict = open_read(&path).unwrap();
+            assert!(OpenOptions::new().write(true).open(&path).is_err());
+        }
+
+        #[test]
+        fn transient_replace_backoff_retries_bounded_and_fails_fast_on_other_errors() {
+            let mut attempts = 0usize;
+            retry_transient_replace(|| {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(std::io::Error::from_raw_os_error(
+                        ERROR_SHARING_VIOLATION as i32,
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap();
+            assert_eq!(attempts, 3);
+
+            // 持续瞬态错误最多尝试 6 次后如实返回
+            let mut bounded_attempts = 0usize;
+            let err = retry_transient_replace(|| {
+                bounded_attempts += 1;
+                Err(std::io::Error::from_raw_os_error(
+                    ERROR_ACCESS_DENIED as i32,
+                ))
+            })
+            .unwrap_err();
+            assert_eq!(bounded_attempts, TRANSIENT_REPLACE_BACKOFF_MS.len() + 1);
+            assert_eq!(err.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+
+            // 非瞬态错误（如磁盘已满 / 已存在）不重试
+            let mut fast_attempts = 0usize;
+            let err = retry_transient_replace(|| {
+                fast_attempts += 1;
+                Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+            })
+            .unwrap_err();
+            assert_eq!(fast_attempts, 1);
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        }
+
+        #[test]
+        fn atomic_write_recovers_from_brief_readonly_handle_contention() {
+            let f = Fixture::new("brief-lock");
+            let path = f.0.join("content.meta.json");
+            fs::write(&path, b"generation-1").unwrap();
+
+            let locked = Arc::new(Barrier::new(2));
+            let holder_path = path.clone();
+            let holder_barrier = Arc::clone(&locked);
+            let holder = std::thread::spawn(move || {
+                // 模拟并发只读句柄（与 open_local_read 一致，不共享删除）
+                let _guard = OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ)
+                    .open(&holder_path)
+                    .unwrap();
+                holder_barrier.wait();
+                std::thread::sleep(Duration::from_millis(45));
+            });
+
+            locked.wait();
+            let outcome = atomic_write_local(&path, b"generation-2", true)
+                .expect("短暂只读占用应在有界退避重试窗口内自愈成功");
+            holder.join().unwrap();
+
+            assert!(outcome.is_durable());
+            assert_eq!(fs::read(&path).unwrap(), b"generation-2");
+            assert_eq!(fs::read_dir(&f.0).unwrap().count(), 1);
+        }
+
+        #[test]
+        fn atomic_write_returns_error_without_swallowing_on_sustained_lock() {
+            let f = Fixture::new("sustained-lock");
+            let path = f.0.join("content.meta.json");
+            fs::write(&path, b"generation-1").unwrap();
+
+            let locked = Arc::new(Barrier::new(2));
+            let release = Arc::new(Barrier::new(2));
+            let holder_path = path.clone();
+            let holder_locked = Arc::clone(&locked);
+            let holder_release = Arc::clone(&release);
+            let holder = std::thread::spawn(move || {
+                let _guard = OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ)
+                    .open(&holder_path)
+                    .unwrap();
+                holder_locked.wait();
+                holder_release.wait();
+            });
+
+            locked.wait();
+            let started = Instant::now();
+            let err = write_local_replace(&path, |file| file.write_all(b"generation-2"))
+                .expect_err("持续超过退避窗口的独占占用必须如实返回错误");
+            let elapsed = started.elapsed();
+            release.wait();
+            holder.join().unwrap();
+
+            assert!(
+                matches!(err, PlatformError::Io { ref source, .. } if is_transient_replace_error(source)),
+                "unexpected error: {err:?}"
+            );
+            assert!(
+                elapsed >= Duration::from_millis(120),
+                "应完整走完有界退避窗口，实际仅耗时 {elapsed:?}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"generation-1");
+            assert_eq!(
+                fs::read_dir(&f.0).unwrap().count(),
+                1,
+                "失败后不得残留未发布的临时文件"
+            );
+        }
     }
 }
 
@@ -1338,6 +1754,14 @@ mod imp {
     }
     pub fn write_stream(
         _: &Path,
+        _: bool,
+        _: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    ) -> Result<LocalWriteOutcome> {
+        unsupported()
+    }
+    pub fn write_stream_with_durability(
+        _: &Path,
+        _: bool,
         _: bool,
         _: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
     ) -> Result<LocalWriteOutcome> {

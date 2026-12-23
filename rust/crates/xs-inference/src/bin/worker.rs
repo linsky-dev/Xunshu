@@ -111,12 +111,13 @@ fn run() -> Result<()> {
         println!("寻枢模型工作进程\n  serve  从标准输入接受语义请求\n  ocr  从标准输入读取图片\n  self-test <预期识别文本>  执行内置模型自检");
         return Ok(());
     }
-    let assets = Assets::installed()?;
     match args.as_slice() {
         [mode] if mode == "serve" => {
+            let assets = Assets::installed_semantic()?;
             serve(&assets, std::io::stdin().lock(), std::io::stdout().lock())
         }
         [mode] if mode == "ocr" => {
+            let assets = Assets::installed_ocr()?;
             let mut ocr = Ocr::new(&assets)?;
             let lines = ocr.recognize(
                 &read_image(std::io::stdin().lock())?,
@@ -127,10 +128,13 @@ fn run() -> Result<()> {
                 &json!({"ok":true,"lines":lines}),
             )
         }
-        [mode, expected] if mode == "self-test" => send(
-            &mut std::io::stdout().lock(),
-            &self_test(&assets, expected)?,
-        ),
+        [mode, expected] if mode == "self-test" => {
+            let assets = Assets::installed()?;
+            send(
+                &mut std::io::stdout().lock(),
+                &self_test(&assets, expected)?,
+            )
+        }
         _ => bail!("模型进程参数无效，运行 --help 查看用法"),
     }
 }

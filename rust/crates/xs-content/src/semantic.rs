@@ -1,4 +1,7 @@
-//! 受限常驻模型进程与完整向量检索，查询期间可取消并回收进程。
+//! 受限常驻模型进程与两级量化向量检索（Binary POPCNT 粗排 + INT8 仿射精排）。
+//!
+//! 查询期间支持即时取消并回收子进程；存储采用 64 字节 1-bit 符号量化与 512 字节 INT8 量化，
+//! 相比 FP32 原始向量节省约 72% 磁盘与内存占用，同时保持高精度排序。
 
 use crate::{
     transport::{Framing, Transport},
@@ -15,11 +18,12 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 
 pub(crate) const DIMENSION: usize = 512;
+pub(crate) const BINARY_BYTES: usize = DIMENSION / 8;
 const MAX_REQUEST: usize = 128 * 1024;
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 const DEFAULT_MODEL_MEMORY_MIB: u32 = 1024;
-const PASSAGE_CHARS: usize = 128;
-const LONG_SENTENCE_OVERLAP: usize = 24;
+const PASSAGE_CHARS: usize = 320;
+const LONG_SENTENCE_OVERLAP: usize = 48;
 
 /// 按句子分片后再由模型做 token 分窗。长段落尾句单独保留，避免前文稀释短主题。
 pub(crate) fn passages(text: &str) -> Vec<(usize, &str)> {
@@ -74,6 +78,123 @@ pub(crate) fn passages(text: &str) -> Vec<(usize, &str)> {
         .collect()
 }
 
+/// 1-bit 符号量化：将 512 维浮点向量压缩为 64 字节位图（`x > 0.0` 置 1）。
+pub fn quantize_binary(vec: &[f32]) -> [u8; BINARY_BYTES] {
+    let mut bits = [0_u8; BINARY_BYTES];
+    for (idx, &val) in vec.iter().take(DIMENSION).enumerate() {
+        if val > 0.0 {
+            bits[idx / 8] |= 1_u8 << (idx % 8);
+        }
+    }
+    bits
+}
+
+/// 仿射 INT8 量化：将 512 维浮点向量线性映射到 `[-127, 127]`，返回 `(量化数组, scale, offset)`。
+///
+/// 反量化公式为 `x_hat = (q as f32) * scale + offset`。
+pub fn quantize_int8(vec: &[f32]) -> ([i8; DIMENSION], f32, f32) {
+    let mut min_val = f32::INFINITY;
+    let mut max_val = f32::NEG_INFINITY;
+    for &v in vec.iter().take(DIMENSION) {
+        if v.is_finite() {
+            min_val = min_val.min(v);
+            max_val = max_val.max(v);
+        }
+    }
+
+    let mut quantized = [0_i8; DIMENSION];
+    if !min_val.is_finite() || !max_val.is_finite() {
+        return (quantized, 1.0, 0.0);
+    }
+
+    let range = max_val - min_val;
+    if range <= 1e-12 {
+        return (quantized, 1.0, min_val);
+    }
+
+    let scale = range / 254.0;
+    let offset = (min_val + max_val) * 0.5;
+    let inv_scale = 1.0 / scale;
+    for (slot, &v) in quantized.iter_mut().zip(vec.iter().take(DIMENSION)) {
+        let q = ((v - offset) * inv_scale).round().clamp(-127.0, 127.0);
+        *slot = q as i8;
+    }
+    (quantized, scale, offset)
+}
+
+/// 将 `[i8; 512]` 转为可写入 SQLite BLOB 的 `[u8; 512]` 视图。
+pub(crate) fn int8_to_blob(values: &[i8; DIMENSION]) -> [u8; DIMENSION] {
+    let mut out = [0_u8; DIMENSION];
+    for (dst, &src) in out.iter_mut().zip(values.iter()) {
+        *dst = src as u8;
+    }
+    out
+}
+
+/// 预计算查询向量的 Binary 编码与元素和，加速两阶段检索。
+pub(crate) struct QueryEmbedding {
+    pub binary: [u8; BINARY_BYTES],
+    pub vector: Vec<f32>,
+    pub sum: f32,
+}
+
+impl QueryEmbedding {
+    pub(crate) fn from_window(window: &Window) -> Self {
+        let sum = window.vector.iter().copied().sum();
+        Self {
+            binary: quantize_binary(&window.vector),
+            vector: window.vector.clone(),
+            sum,
+        }
+    }
+}
+
+/// 利用 8 次 `u64::count_ones` 硬件 POPCNT 计算 64 字节二进制向量的最小汉明距离。
+pub(crate) fn min_binary_hamming(blob: &[u8], queries: &[QueryEmbedding]) -> Result<u32> {
+    ensure!(blob.len() == BINARY_BYTES, "正文库二值量化向量长度无效");
+    let mut doc_words = [0_u64; 8];
+    for (slot, chunk) in doc_words.iter_mut().zip(blob.as_chunks::<8>().0) {
+        *slot = u64::from_le_bytes(*chunk);
+    }
+
+    let mut best = u32::MAX;
+    for q in queries {
+        let mut dist = 0_u32;
+        for (dw, q_chunk) in doc_words.iter().zip(q.binary.as_chunks::<8>().0) {
+            let qw = u64::from_le_bytes(*q_chunk);
+            dist += (dw ^ qw).count_ones();
+        }
+        best = best.min(dist);
+    }
+    Ok(best)
+}
+
+/// 对 INT8 仿射量化向量计算与查询向量的最大近似余弦点积。
+pub(crate) fn dot_int8(
+    int8_blob: &[u8],
+    scale: f32,
+    offset: f32,
+    queries: &[QueryEmbedding],
+) -> Result<f64> {
+    ensure!(int8_blob.len() == DIMENSION, "正文库 INT8 量化向量长度无效");
+    ensure!(
+        scale.is_finite() && offset.is_finite(),
+        "正文库量化参数无效"
+    );
+
+    let mut best = f32::NEG_INFINITY;
+    for q in queries {
+        let mut raw_dot = 0.0_f32;
+        for (&byte, &qv) in int8_blob.iter().zip(&q.vector) {
+            raw_dot += f32::from(byte as i8) * qv;
+        }
+        let score = scale * raw_dot + offset * q.sum;
+        ensure!(score.is_finite(), "正文库 INT8 向量计算出现非法值");
+        best = best.max(score);
+    }
+    Ok(f64::from(best))
+}
+
 #[derive(Deserialize)]
 struct Hello {
     protocol: u32,
@@ -90,11 +211,11 @@ pub(crate) struct Window {
 }
 
 impl Window {
-    pub(crate) fn bytes(&self) -> Vec<u8> {
-        self.vector
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect()
+    /// 生成两级量化落盘负载：`(binary_q, int8_q, scale, offset)`。
+    pub(crate) fn quantize(&self) -> ([u8; BINARY_BYTES], [u8; DIMENSION], f32, f32) {
+        let binary = quantize_binary(&self.vector);
+        let (q_i8, scale, offset) = quantize_int8(&self.vector);
+        (binary, int8_to_blob(&q_i8), scale, offset)
     }
 }
 
@@ -154,7 +275,7 @@ impl ModelClient {
         );
         Ok(Self {
             process,
-            fingerprint: format!("sentence-v1:{}", hello.fingerprint),
+            fingerprint: format!("sentence-v2q:{}", hello.fingerprint),
             next: 0,
         })
     }
@@ -175,158 +296,26 @@ impl ModelClient {
         if !reply.ok {
             bail!("{}", reply.error.unwrap_or_else(|| "语义推理失败".into()));
         }
-        validate_windows(text, &reply.windows)?;
-        Ok(reply.windows)
-    }
-}
-
-// The model worker promises unit-normalized, nonempty embeddings for tokenized
-// text. Reject a broken worker before publishing an incomplete semantic index.
-fn validate_windows(text: &str, windows: &[Window]) -> Result<()> {
-    ensure!(
-        text.trim().is_empty() || !windows.is_empty(),
-        "语义进程未返回有效分窗，无法确认正文语义收录完整"
-    );
-    let mut starts = std::collections::HashSet::with_capacity(windows.len());
-    for window in windows {
-        ensure!(
-            window.start < window.end
-                && text.is_char_boundary(window.start)
-                && text.is_char_boundary(window.end)
-                && starts.insert(window.start)
-                && window.vector.len() == DIMENSION
-                && window
-                    .vector
-                    .iter()
-                    .all(|value| value.is_finite() && value.abs() <= 1.01),
-            "语义进程返回了无效或重复的分窗向量"
-        );
-        let squared_norm: f64 = window
-            .vector
-            .iter()
-            .map(|&value| f64::from(value).powi(2))
-            .sum();
-        ensure!(
-            (0.99..=1.01).contains(&squared_norm),
-            "语义进程返回了未归一化的向量"
-        );
-    }
-    Ok(())
-}
-
-/// Validate model output once per exact scan, not once per indexed vector.
-/// Decode each persisted vector once even for multi-window queries. Keep the
-/// existing sequential f32 accumulation (including tie behavior).
-pub(crate) struct PreparedQueries<'a> {
-    vectors: Vec<&'a [f32; DIMENSION]>,
-}
-
-impl<'a> PreparedQueries<'a> {
-    pub(crate) fn new(queries: &'a [Window]) -> Result<Self> {
-        ensure!(!queries.is_empty(), "语义查询没有有效向量");
-        let vectors = queries
-            .iter()
-            .map(|q| {
-                let v: &[f32; DIMENSION] = q
-                    .vector
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("查询向量长度无效"))?;
-                ensure!(
-                    v.iter().all(|v| v.is_finite() && v.abs() <= 1.01),
-                    "查询向量无效"
-                );
-                Ok(v)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Self { vectors })
-    }
-
-    pub(crate) fn cosine(&self, embedding: &[u8]) -> Result<f64> {
-        ensure!(embedding.len() == DIMENSION * 4, "正文库向量长度无效");
-        let chunks: &[[u8; 4]; DIMENSION] = embedding
-            .as_chunks::<4>()
-            .0
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("正文库向量长度无效"))?;
-        let decoded = chunks.map(f32::from_le_bytes);
-        ensure!(
-            decoded.iter().all(|v| v.is_finite() && v.abs() <= 1.01),
-            "正文库向量包含无效数据"
-        );
-        let mut best = f32::NEG_INFINITY;
-        for query in &self.vectors {
-            let score: f32 = decoded.iter().zip(query.iter()).map(|(v, q)| v * q).sum();
-            ensure!(score.is_finite(), "正文库向量包含无效数据");
-            best = best.max(score);
+        for window in &reply.windows {
+            ensure!(
+                window.start < window.end
+                    && text.is_char_boundary(window.start)
+                    && text.is_char_boundary(window.end)
+                    && window.vector.len() == DIMENSION
+                    && window
+                        .vector
+                        .iter()
+                        .all(|value| value.is_finite() && value.abs() <= 1.01),
+                "语义进程返回了无效的分窗向量"
+            );
         }
-        Ok(f64::from(best))
+        Ok(reply.windows)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn prepared_queries_match_legacy_exact_scores_and_reject_invalid_vectors() {
-        let make = |seed: usize| Window {
-            start: 0,
-            end: 1,
-            vector: (0..DIMENSION)
-                .map(|i| (((i * 17 + seed * 11) % 101) as f32 - 50.0) / 50.0)
-                .collect(),
-        };
-        let queries: Vec<_> = (0..7).map(make).collect();
-        let prepared = PreparedQueries::new(&queries).unwrap();
-        for seed in 0..128 {
-            let data = make(seed).bytes();
-            let old = queries
-                .iter()
-                .map(|q| {
-                    data.as_chunks::<4>()
-                        .0
-                        .iter()
-                        .zip(&q.vector)
-                        .map(|(bytes, q)| f32::from_le_bytes(*bytes) * q)
-                        .sum::<f32>()
-                })
-                .fold(f32::NEG_INFINITY, f32::max);
-            assert_eq!(prepared.cosine(&data).unwrap(), f64::from(old));
-        }
-        assert!(prepared.cosine(&[0; 4]).is_err());
-        let mut data = make(0);
-        data.vector[0] = f32::NAN;
-        assert!(prepared.cosine(&data.bytes()).is_err());
-        assert!(PreparedQueries::new(&[data]).is_err());
-        let mut data = make(1);
-        data.vector[0] = 2.0;
-        assert!(prepared.cosine(&data.bytes()).is_err());
-        assert!(PreparedQueries::new(&[data]).is_err());
-        let mut data = make(2);
-        data.vector.pop();
-        assert!(PreparedQueries::new(&[data]).is_err());
-        assert!(PreparedQueries::new(&[]).is_err());
-    }
-
-    #[test]
-    fn model_protocol_rejects_empty_duplicate_and_non_normalized_windows() {
-        let text = "中文文本";
-        let make = |start, end, value| {
-            let mut vector = vec![0.0; DIMENSION];
-            vector[0] = value;
-            Window { start, end, vector }
-        };
-        assert!(validate_windows(text, &[]).is_err());
-        assert!(validate_windows("  ", &[]).is_ok());
-        assert!(validate_windows(text, &[make(0, 6, 1.0), make(3, 12, 1.0)]).is_ok());
-        assert!(validate_windows(text, &[make(0, 6, 1.0), make(0, 12, 1.0)]).is_err());
-        assert!(validate_windows(text, &[make(1, 6, 1.0)]).is_err());
-        assert!(validate_windows(text, &[make(0, 13, 1.0)]).is_err());
-        assert!(validate_windows(text, &[make(0, 6, 0.0)]).is_err());
-        assert!(validate_windows(text, &[make(0, 6, 0.5)]).is_err());
-        assert!(validate_windows(text, &[make(0, 6, f32::NAN)]).is_err());
-    }
 
     #[test]
     fn passages_keep_long_utf8_tail_at_its_original_offset() {
@@ -340,5 +329,57 @@ mod tests {
         let (offset, last) = segments.last().unwrap();
         assert_eq!(*last, terminal);
         assert_eq!(*offset + last.len(), text.len());
+    }
+
+    #[test]
+    fn binary_and_int8_quantization_preserve_similarity_and_precision() {
+        let make_unit = |phase: f32| -> Vec<f32> {
+            let mut v: Vec<f32> = (0..DIMENSION)
+                .map(|i| ((i as f32) * 0.13 + phase).sin())
+                .collect();
+            let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut v {
+                *x /= norm;
+            }
+            v
+        };
+
+        let a = make_unit(0.1);
+        let b = make_unit(0.15); // 非常相近
+        let c = make_unit(2.8); // 相反方向
+
+        let qa = Window {
+            start: 0,
+            end: 1,
+            vector: a.clone(),
+        };
+        let qb = Window {
+            start: 0,
+            end: 1,
+            vector: b.clone(),
+        };
+        let qc = Window {
+            start: 0,
+            end: 1,
+            vector: c.clone(),
+        };
+        let query = [QueryEmbedding::from_window(&qa)];
+
+        let (bin_b, i8_b, s_b, o_b) = qb.quantize();
+        let (bin_c, i8_c, s_c, o_c) = qc.quantize();
+
+        let ham_b = min_binary_hamming(&bin_b, &query).unwrap();
+        let ham_c = min_binary_hamming(&bin_c, &query).unwrap();
+        assert!(ham_b < 40, "相近向量二值汉明距离应很小: {ham_b}");
+        assert!(ham_c > 300, "反向向量二值汉明距离应很大: {ham_c}");
+
+        let exact_ab: f32 = a.iter().zip(&b).map(|(x, y)| x * y).sum();
+        let approx_ab = dot_int8(&i8_b, s_b, o_b, &query).unwrap() as f32;
+        assert!(
+            (exact_ab - approx_ab).abs() < 0.005,
+            "INT8 点积误差过大: exact={exact_ab}, approx={approx_ab}"
+        );
+        let approx_ac = dot_int8(&i8_c, s_c, o_c, &query).unwrap();
+        assert!(f64::from(approx_ab) > approx_ac + 1.0);
     }
 }

@@ -14,8 +14,8 @@
 | 直接父目录 | `parent:"C:\Program Files"` | 精确父目录，排除更深层子目录；不访问该路径 |
 | 来源 | `source:efu:archive` | 来源文字过滤；不连接离线来源 |
 | 大小 | `size:>1MB`、`size:1.5KB`、`size:1KB..2MB` | 精确整数/有理数比较，支持开区间端点省略；KB/MB 与 KiB/MiB 均使用 1024 倍数，不使用浮点数 |
-| 日期 | `dm:2026-11`、`dm:utc:2026-11`、`mtime:2026-11-08T10:00:00Z` | 日历范围默认按系统本地时区；`utc:` 指定 UTC；`>某日` 表示该日结束以后 |
-| 相对日期 | `dm:today`、`dm:yesterday`、`dm:7days`、`dm:thisyear` | 本地日历边界在解析时确定，`7days` 为滚动时长；`Query::parse_at` 保留固定时刻与 UTC 日历语义 |
+| 日期 | `dm:2026-11`、`dm:utc:2026-11`、`mtime:2026-11-08T10:00:00Z` | 日历及无后缀时刻固定采用东八区，显式 utc: 和 Z 保留绝对时间语义 |
+| 相对日期 | `dm:today`、`dm:yesterday`、`dm:7days`、`dm:thisyear` | `7days` 为滚动时长，`Query::parse_at` 与实时搜索采用相同日历边界 |
 | 时间戳 | `mtime:@1794132000` | 明确的 Unix UTC 秒数 |
 | 通配符 | `*.pdf`、`report_?.txt` | 对完整字段匹配，`?` 为一个 Unicode 标量；Unicode 组合音标按完整字面量片段归一化 |
 | 大小写 | `case:README`、`case:<Report\|README>` | 仅该词或该组区分大小写；普通查询采用 NFKC + Unicode 小写 |

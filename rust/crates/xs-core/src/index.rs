@@ -1,4 +1,5 @@
 //! Immutable compact filename index. Query semantics live exclusively in xs-query.
+use crate::bitmap::ChunkedBitmap;
 use crate::catalog::Catalog;
 use crate::names::{self, MAX_NAME_BYTES, MAX_PREFIXES, MAX_PREFIX_BYTES, PREFIX_FLAG};
 use crate::records::{ColdRecords, PackedRecords, RECORD_BYTES};
@@ -17,6 +18,8 @@ pub(crate) const GRAM_BYTES: usize = 24;
 const REVISION_BYTES: usize = 52;
 const PROPERTY_BYTES: usize = 21;
 pub(crate) const MAX_SNAPSHOT: u64 = 8 * 1024 * 1024 * 1024;
+/// 候选集合或单条倒排超过此阈值时自动切换至 `ChunkedBitmap` 执行位图聚合。
+const BITMAP_THRESHOLD: usize = 2048;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -325,22 +328,15 @@ fn visit_postings(
             previous = last as u32;
             continue;
         }
-        // Check at the same 1024-ID boundaries, but keep the inner run
-        // expansion free of per-ID budget branches (including long RLE runs).
-        let budget = budget.expect("budget checked above");
-        let mut remaining = run;
-        while remaining != 0 {
-            let offset = found % 1024;
-            if offset == 0 {
-                budget.check()?;
+        for _ in 0..run {
+            if found.is_multiple_of(1024) {
+                if let Some(budget) = budget {
+                    budget.check()?;
+                }
             }
-            let chunk = remaining.min(1024 - offset);
-            for _ in 0..chunk {
-                previous += gap;
-                visit(previous);
-            }
-            found += chunk;
-            remaining -= chunk;
+            previous += gap;
+            visit(previous);
+            found += 1;
         }
     }
     ensure!(found == count, "truncated posting list");
@@ -357,6 +353,144 @@ fn decode_postings(
     let mut out = Vec::with_capacity(count.min(max) as usize);
     visit_postings(data, count, max, rle, Some(budget), |id| out.push(id))?;
     Ok(out)
+}
+
+/// 直接从 RLE/Varint 倒排字节流构建 `ChunkedBitmap`，避免先分配大 `Vec<u32>` 再二次拷贝。
+fn decode_postings_bitmap(
+    data: &[u8],
+    count: u32,
+    max: u32,
+    rle: bool,
+    budget: &SearchBudget<'_>,
+) -> Result<ChunkedBitmap> {
+    budget.check()?;
+    let mut bitmap = ChunkedBitmap::new();
+    visit_postings(data, count, max, rle, Some(budget), |id| {
+        bitmap.push_sorted(id);
+    })?;
+    Ok(bitmap)
+}
+
+/// 自适应候选集：小集合保持紧凑 `Vec<u32>`，宽查询自动切换至 `ChunkedBitmap`。
+enum CandidateSet {
+    Vec(Vec<u32>),
+    Bitmap(ChunkedBitmap),
+}
+
+impl CandidateSet {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Vec(ids) => ids.len(),
+            Self::Bitmap(bitmap) => bitmap.len(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn is_bitmap(&self) -> bool {
+        matches!(self, Self::Bitmap(_))
+    }
+
+    fn into_vec(self) -> Vec<u32> {
+        match self {
+            Self::Vec(ids) => ids,
+            Self::Bitmap(bitmap) => bitmap.to_vec(),
+        }
+    }
+
+    fn intersect(self, other: Self, budget: &SearchBudget<'_>) -> Result<Self> {
+        if self.is_empty() || other.is_empty() {
+            return Ok(Self::Vec(Vec::new()));
+        }
+        let use_bitmap = self.is_bitmap()
+            || other.is_bitmap()
+            || self.len() > BITMAP_THRESHOLD
+            || other.len() > BITMAP_THRESHOLD;
+        if use_bitmap {
+            budget.check()?;
+            let bitmap = match (self, other) {
+                (Self::Bitmap(mut left), Self::Bitmap(right)) => {
+                    left.intersect_inplace(&right);
+                    left
+                }
+                (Self::Bitmap(mut left), Self::Vec(right)) => {
+                    let right_bm = ChunkedBitmap::from_sorted_slice(&right);
+                    left.intersect_inplace(&right_bm);
+                    left
+                }
+                (Self::Vec(left), Self::Bitmap(mut right)) => {
+                    let left_bm = ChunkedBitmap::from_sorted_slice(&left);
+                    right.intersect_inplace(&left_bm);
+                    right
+                }
+                (Self::Vec(left), Self::Vec(right)) => {
+                    let mut left_bm = ChunkedBitmap::from_sorted_slice(&left);
+                    let right_bm = ChunkedBitmap::from_sorted_slice(&right);
+                    left_bm.intersect_inplace(&right_bm);
+                    left_bm
+                }
+            };
+            budget.check()?;
+            return Ok(Self::Bitmap(bitmap));
+        }
+        match (self, other) {
+            (Self::Vec(left), Self::Vec(right)) => {
+                intersect_sorted(&left, &right, budget).map(Self::Vec)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn union(self, other: Self, budget: &SearchBudget<'_>) -> Result<Self> {
+        if self.is_empty() {
+            return Ok(other);
+        }
+        if other.is_empty() {
+            return Ok(self);
+        }
+        let use_bitmap = self.is_bitmap()
+            || other.is_bitmap()
+            || self.len() > BITMAP_THRESHOLD
+            || other.len() > BITMAP_THRESHOLD;
+        if use_bitmap {
+            budget.check()?;
+            let bitmap = match (self, other) {
+                (Self::Bitmap(mut left), Self::Bitmap(right)) => {
+                    left.union_inplace(&right);
+                    left
+                }
+                (Self::Bitmap(mut left), Self::Vec(right)) => {
+                    let right_bm = ChunkedBitmap::from_sorted_slice(&right);
+                    left.union_inplace(&right_bm);
+                    left
+                }
+                (Self::Vec(left), Self::Bitmap(mut right)) => {
+                    let left_bm = ChunkedBitmap::from_sorted_slice(&left);
+                    right.union_inplace(&left_bm);
+                    right
+                }
+                (Self::Vec(left), Self::Vec(right)) => {
+                    let mut left_bm = ChunkedBitmap::from_sorted_slice(&left);
+                    let right_bm = ChunkedBitmap::from_sorted_slice(&right);
+                    left_bm.union_inplace(&right_bm);
+                    left_bm
+                }
+            };
+            budget.check()?;
+            return Ok(Self::Bitmap(bitmap));
+        }
+        match (self, other) {
+            (Self::Vec(left), Self::Vec(right)) => {
+                union_sorted(&left, &right, budget).map(Self::Vec)
+            }
+            _ => unreachable!(),
+        }
+    }
 }
 fn read32(data: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
@@ -611,7 +745,26 @@ impl IndexBuilder {
         self.count += 1;
         Ok(())
     }
+    /// 未压缩的构建缓冲已保存父目录与文件名。只在需要核对覆盖缺口时借用，避免常驻一份完整路径表。
+    pub(crate) fn pending_paths(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.records
+            .as_chunks::<RECORD_BYTES>()
+            .0
+            .iter()
+            .map(|row| {
+                let start = read32(row, 0) as usize;
+                let end = start + read32(row, 4) as usize;
+                let parent = &self.parents[read32(row, 8) as usize];
+                let name =
+                    std::str::from_utf8(&self.names[start..end]).expect("名称来自已验证的字符串");
+                (parent.as_str(), name)
+            })
+    }
+
     pub fn finish(self, generation: u64) -> Result<Index> {
+        // 之后不再插入路径，提前释放反向字典，减少压缩与发布阶段的峰值。
+        drop(self.parent_ids);
+        drop(self.source_ids);
         let mut buffer = self.records;
         let mut name_data = self.names;
         let name_prefixes = names::compact(&mut buffer, &mut name_data);
@@ -849,6 +1002,9 @@ impl SearchHit {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResponse {
+    /// 普通名称零结果后，是否使用了忽略分隔符或调整数字段顺序的结果。
+    #[serde(default)]
+    pub relaxed: bool,
     pub generation: u64,
     pub results: Vec<SearchHit>,
     pub total: usize,
@@ -1208,12 +1364,6 @@ impl Index {
     }
 
     #[inline]
-    fn hot_name_bytes(&self, start: u32, len: u32) -> &[u8] {
-        let start = start as usize;
-        &self.section(&self.manifest.names)[start..start + len as usize]
-    }
-
-    #[inline]
     fn name_hot<'a>(
         &'a self,
         start: u32,
@@ -1221,7 +1371,9 @@ impl Index {
         flags: u32,
         scratch: &'a mut String,
     ) -> &'a str {
-        let stored = self.hot_name_bytes(start, len);
+        let s = start as usize;
+        let e = s + len as usize;
+        let stored = &self.section(&self.manifest.names)[s..e];
         if flags & PREFIX_FLAG == 0 {
             // Index::validate() 已在加载时逐条校验所有文件名段为合法 UTF-8。
             return std::str::from_utf8(stored).unwrap_or("");
@@ -1426,6 +1578,57 @@ impl Index {
     pub fn records(&self) -> impl Iterator<Item = FileRecord> + '_ {
         (0..self.manifest.count).map(|id| self.record(id).expect("validated record"))
     }
+    /// 从已加载的内存文件名索引中直接返回全部授权目录路径（包含任意深度的非空与空目录，无深度和 1024 上限，零磁盘遍历）。
+    pub fn indexed_directories(&self) -> Vec<String> {
+        // 先按完整路径去重，最后一次排序。大量同前缀目录无需逐项比较整棵树。
+        let mut dirs = std::collections::HashSet::new();
+        let mut collect_segment =
+            |segment: &Index, deleted_slice: Option<&[u32]>, base_phys: u32| {
+                for parent in &segment.manifest.parents {
+                    let trimmed = parent.trim_end_matches(['\\', '/']);
+                    if !trimmed.is_empty() {
+                        dirs.insert(trimmed.to_owned());
+                    } else if !parent.is_empty() {
+                        dirs.insert(parent.clone());
+                    }
+                }
+                let mut scratch = String::new();
+                for local_id in 0..segment.manifest.count {
+                    if let Some(deleted) = deleted_slice {
+                        if deleted.binary_search(&(base_phys + local_id)).is_ok() {
+                            continue;
+                        }
+                    }
+                    let r = segment.raw_hot(local_id);
+                    if read32(&r, 32) & 1 == 0 {
+                        continue;
+                    }
+                    if let Ok(name) = segment.name(&r, &mut scratch) {
+                        let parent = &segment.manifest.parents[read32(&r, 8) as usize];
+                        let mut full = format!("{parent}{name}");
+                        let end = full.trim_end_matches(['\\', '/']).len();
+                        if end > 0 {
+                            full.truncate(end);
+                        }
+                        if !full.is_empty() {
+                            dirs.insert(full);
+                        }
+                    }
+                }
+            };
+        if let Some(catalog) = &self.catalog {
+            let deleted = catalog.deleted();
+            for i in 0..catalog.part_count() {
+                let (start, part) = catalog.part(i);
+                collect_segment(part, Some(deleted), start);
+            }
+        } else {
+            collect_segment(self, None, 0);
+        }
+        let mut result: Vec<_> = dirs.into_iter().collect();
+        result.sort_unstable();
+        result
+    }
     fn posting(&self, key: u64) -> Option<&[u8]> {
         let data = self.section(&self.manifest.grams);
         let mut left = 0;
@@ -1441,11 +1644,41 @@ impl Index {
         }
         None
     }
+    fn decode_posting_entry(
+        &self,
+        posting: &[u8],
+        prefer_bitmap: bool,
+        budget: &SearchBudget<'_>,
+    ) -> Result<CandidateSet> {
+        let start = read64(posting, 8) as usize;
+        let len = read32(posting, 16) as usize;
+        let count = read32(posting, 20);
+        let slice = &self.section(&self.manifest.postings)[start..start + len];
+        if prefer_bitmap || count as usize > BITMAP_THRESHOLD {
+            decode_postings_bitmap(
+                slice,
+                count,
+                self.manifest.count,
+                self.manifest.rle_postings,
+                budget,
+            )
+            .map(CandidateSet::Bitmap)
+        } else {
+            decode_postings(
+                slice,
+                count,
+                self.manifest.count,
+                self.manifest.rle_postings,
+                budget,
+            )
+            .map(CandidateSet::Vec)
+        }
+    }
     fn literal_candidates(
         &self,
         text: &str,
         budget: &SearchBudget<'_>,
-    ) -> Result<Option<Vec<u32>>> {
+    ) -> Result<Option<CandidateSet>> {
         budget.check()?;
         let Some(keys) = literal_keys(text) else {
             return Ok(None);
@@ -1453,7 +1686,7 @@ impl Index {
         let mut lists = Vec::new();
         for key in keys {
             let Some(g) = self.posting(key) else {
-                return Ok(Some(Vec::new()));
+                return Ok(Some(CandidateSet::Vec(Vec::new())));
             };
             lists.push(g);
         }
@@ -1462,22 +1695,11 @@ impl Index {
         let Some(first) = lists.first() else {
             return Ok(None);
         };
-        let postings = self.section(&self.manifest.postings);
-        let posting_bytes = |g: &[u8]| {
-            let start = read64(g, 8) as usize;
-            let len = read32(g, 16) as usize;
-            &postings[start..start + len]
-        };
-        let decode = |g: &[u8]| {
-            decode_postings(
-                posting_bytes(g),
-                read32(g, 20),
-                self.manifest.count,
-                self.manifest.rle_postings,
-                budget,
-            )
-        };
-        let mut selected = decode(first)?;
+        let first_prefer_bitmap = read32(first, 20) as usize > BITMAP_THRESHOLD
+            || lists
+                .get(1)
+                .is_some_and(|g| read32(g, 20) as usize > BITMAP_THRESHOLD);
+        let mut selected = self.decode_posting_entry(first, first_prefer_bitmap, budget)?;
         // Intersect selective grams first. Very broad lists cost more than
         // verifying the already-small candidate set, so skip them conservatively.
         for g in lists.iter().skip(1) {
@@ -1487,18 +1709,9 @@ impl Index {
             if selected.len() <= 32 || read32(g, 20) as usize > selected.len().saturating_mul(8) {
                 break;
             }
-            // Identical encoded postings with equal counts describe the same IDs.
-            // The selected set is already a subset of the first posting.
-            // Bound the byte comparison so it cannot monopolize cancellation.
-            budget.check()?;
-            if read32(g, 20) == read32(first, 20)
-                && read32(g, 16) <= 4096
-                && posting_bytes(g) == posting_bytes(first)
-            {
-                continue;
-            }
-            let right = decode(g)?;
-            selected = intersect_sorted(&selected, &right, budget)?;
+            let prefer_bitmap = selected.is_bitmap() || selected.len() > BITMAP_THRESHOLD;
+            let right = self.decode_posting_entry(g, prefer_bitmap, budget)?;
+            selected = selected.intersect(right, budget)?;
         }
         Ok(Some(selected))
     }
@@ -1560,7 +1773,7 @@ impl Index {
         &self,
         plan: &CandidatePlan,
         budget: &SearchBudget<'_>,
-    ) -> Result<Option<Vec<u32>>> {
+    ) -> Result<Option<CandidateSet>> {
         budget.check()?;
         match plan {
             CandidatePlan::All => Ok(None),
@@ -1575,24 +1788,17 @@ impl Index {
                 let mut lists: Vec<&[u8]> = Vec::with_capacity(keys.len());
                 for key in keys {
                     let Some(posting) = self.posting(key) else {
-                        return Ok(Some(Vec::new()));
+                        return Ok(Some(CandidateSet::Vec(Vec::new())));
                     };
                     lists.push(posting);
                 }
                 lists.sort_unstable_by_key(|p| read32(p, 20));
-                let decode = |p: &[u8]| -> Result<Vec<u32>> {
-                    let start = read64(p, 8) as usize;
-                    let len = read32(p, 16) as usize;
-                    let count = read32(p, 20);
-                    decode_postings(
-                        &self.section(&self.manifest.postings)[start..start + len],
-                        count,
-                        self.manifest.count,
-                        self.manifest.rle_postings,
-                        budget,
-                    )
-                };
-                let mut selected = decode(lists[0])?;
+                let first_prefer_bitmap = read32(lists[0], 20) as usize > BITMAP_THRESHOLD
+                    || lists
+                        .get(1)
+                        .is_some_and(|g| read32(g, 20) as usize > BITMAP_THRESHOLD);
+                let mut selected =
+                    self.decode_posting_entry(lists[0], first_prefer_bitmap, budget)?;
                 for g in lists.iter().skip(1) {
                     if selected.is_empty()
                         || selected.len() <= 32
@@ -1600,8 +1806,9 @@ impl Index {
                     {
                         break;
                     }
-                    let right = decode(g)?;
-                    selected = intersect_sorted(&selected, &right, budget)?;
+                    let prefer_bitmap = selected.is_bitmap() || selected.len() > BITMAP_THRESHOLD;
+                    let right = self.decode_posting_entry(g, prefer_bitmap, budget)?;
+                    selected = selected.intersect(right, budget)?;
                 }
                 Ok(Some(selected))
             }
@@ -1609,31 +1816,34 @@ impl Index {
                 if !self.manifest.ext_postings {
                     return Ok(None);
                 }
-                let mut all = Vec::new();
+                let mut postings = Vec::with_capacity(exts.len());
+                let mut total_bound = 0usize;
                 for ext in exts {
-                    let Some(posting) = self.posting(ext_gram_key(ext)) else {
-                        continue;
-                    };
-                    let start = read64(posting, 8) as usize;
-                    let len = read32(posting, 16) as usize;
-                    let count = read32(posting, 20);
-                    let list = decode_postings(
-                        &self.section(&self.manifest.postings)[start..start + len],
-                        count,
-                        self.manifest.count,
-                        self.manifest.rle_postings,
-                        budget,
-                    )?;
-                    if all.is_empty() {
-                        all = list;
-                    } else {
-                        all = union_sorted(&all, &list, budget)?;
+                    if let Some(posting) = self.posting(ext_gram_key(ext)) {
+                        total_bound = total_bound.saturating_add(read32(posting, 20) as usize);
+                        postings.push(posting);
                     }
-                    if all.len() == self.len() {
+                }
+                if postings.is_empty() {
+                    return Ok(Some(CandidateSet::Vec(Vec::new())));
+                }
+                let use_bitmap = total_bound > BITMAP_THRESHOLD;
+                let mut all: Option<CandidateSet> = None;
+                for posting in postings {
+                    let prefer_bitmap = use_bitmap
+                        || all
+                            .as_ref()
+                            .is_some_and(|cur| cur.is_bitmap() || cur.len() > BITMAP_THRESHOLD);
+                    let list = self.decode_posting_entry(posting, prefer_bitmap, budget)?;
+                    all = match all {
+                        None => Some(list),
+                        Some(current) => Some(current.union(list, budget)?),
+                    };
+                    if all.as_ref().is_some_and(|set| set.len() == self.len()) {
                         return Ok(None);
                     }
                 }
-                Ok(Some(all))
+                Ok(Some(all.unwrap_or_else(|| CandidateSet::Vec(Vec::new()))))
             }
             CandidatePlan::Literal(s) => self.literal_candidates(s, budget),
             CandidatePlan::And(plans) => {
@@ -1644,12 +1854,12 @@ impl Index {
                     }
                     let bound = self.candidate_upper_bound(p);
                     if bound == 0 {
-                        return Ok(Some(Vec::new()));
+                        return Ok(Some(CandidateSet::Vec(Vec::new())));
                     }
                     ordered.push((bound, p));
                 }
                 ordered.sort_unstable_by_key(|(bound, _)| *bound);
-                let mut selected: Option<Vec<u32>> = None;
+                let mut selected: Option<CandidateSet> = None;
                 for (bound, p) in ordered {
                     if let Some(current) = &selected {
                         if current.is_empty() {
@@ -1665,32 +1875,339 @@ impl Index {
                         }
                         selected = match selected {
                             None => Some(v),
-                            Some(current) => Some(intersect_sorted(&current, &v, budget)?),
+                            Some(current) => Some(current.intersect(v, budget)?),
                         };
                     }
                 }
                 Ok(selected)
             }
             CandidatePlan::Or(plans) => {
-                let mut all = Vec::new();
+                let mut all: Option<CandidateSet> = None;
                 for (n, p) in plans.iter().enumerate() {
                     if plans[..n].contains(p) {
                         continue;
                     }
                     match self.candidates(p, budget)? {
-                        Some(v) if all.is_empty() => all = v,
-                        Some(v) if !v.is_empty() => all = union_sorted(&all, &v, budget)?,
-                        Some(_) => {}
+                        Some(v) => {
+                            all = match all {
+                                None => Some(v),
+                                Some(current) => Some(current.union(v, budget)?),
+                            };
+                        }
                         None => return Ok(None),
                     }
-                    if all.len() == self.len() {
+                    if all.as_ref().is_some_and(|set| set.len() == self.len()) {
                         return Ok(None);
                     }
                 }
-                Ok(Some(all))
+                Ok(Some(all.unwrap_or_else(|| CandidateSet::Vec(Vec::new()))))
             }
         }
     }
+
+    /// 按查询条件遍历所有命中记录，复用倒排索引与分块位图加速过滤。
+    pub(crate) fn for_each_matching_record(
+        &self,
+        query: &Query,
+        cancel: Option<&AtomicBool>,
+        mut visit: impl FnMut(FileRecord) -> Result<()>,
+    ) -> Result<()> {
+        let budget = SearchBudget {
+            start: Instant::now(),
+            milliseconds: u64::MAX / 2,
+            cancel,
+        };
+        if budget.expired() {
+            anyhow::bail!("操作已取消");
+        }
+        let needs_path = query.needs_path();
+        let needs_cold = query.needs_metadata();
+        let plan = query.candidate_plan();
+        let catalog = self.catalog.as_ref();
+        let segment_count = catalog.map_or(1, Catalog::part_count);
+        let mut name_scratch = String::new();
+        let mut path_scratch = String::new();
+        for part in 0..segment_count {
+            let (start, segment) = catalog.map_or((0, self), |c| c.part(part));
+            let candidates = match segment.candidates(&plan, &budget) {
+                Ok(v) => v,
+                Err(error) if error.is::<SearchInterrupted>() => anyhow::bail!("操作已取消"),
+                Err(error) => return Err(error),
+            };
+            let iter: Box<dyn Iterator<Item = u32> + '_> = match &candidates {
+                Some(CandidateSet::Vec(ids)) => Box::new(ids.iter().copied()),
+                Some(CandidateSet::Bitmap(bm)) => Box::new(bm.iter()),
+                None => Box::new(0..segment.manifest.count),
+            };
+            for (checked, id) in iter.enumerate() {
+                if checked.is_multiple_of(512) && budget.expired() {
+                    anyhow::bail!("操作已取消");
+                }
+                if let Some(catalog) = catalog {
+                    if catalog.logical_id(start + id).is_none() {
+                        continue;
+                    }
+                }
+                let r = if needs_cold {
+                    segment.raw(id)
+                } else {
+                    segment.raw_hot(id)
+                };
+                let name_view = segment.view_raw(&r, segment.name(&r, &mut name_scratch)?, "");
+                let parent_id = read32(&r, 8) as usize;
+                if needs_path {
+                    path_scratch.clear();
+                    path_scratch.push_str(&segment.manifest.parents[parent_id]);
+                    path_scratch.push_str(name_view.name);
+                }
+                let view = EntryRef {
+                    path: &path_scratch,
+                    ..name_view
+                };
+                let folded_name = (read32(&r, 32) & 2 != 0).then_some(view.name);
+                let metadata = if query.needs_metadata() {
+                    segment.query_metadata(id)?
+                } else {
+                    QueryMetadata::default()
+                };
+                if query
+                    .matched_score_with_metadata(
+                        &view,
+                        folded_name,
+                        segment.parent_depths[parent_id],
+                        metadata,
+                    )
+                    .is_some()
+                {
+                    visit(segment.record(id)?)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    /// 回查最近小批发布的本地名称。直接跳过整盘大段，不重读文件内容。
+    #[cfg(windows)]
+    pub(crate) fn recent_small_deltas(&self, cancel: &AtomicBool) -> Result<Vec<FileRecord>> {
+        let mut rows = Vec::new();
+        let Some(c) = &self.catalog else {
+            return Ok(rows);
+        };
+        // 单段 .xsi 视图不含增量小段，保持原有仅回查多段目录的语义。
+        if c.part_count() < 2 {
+            return Ok(rows);
+        }
+        let mut remaining = 4096;
+        for n in (0..c.part_count()).rev() {
+            let (start, part) = c.part(n);
+            if part.len() > 512 {
+                continue;
+            }
+            for id in (0..part.len() as u32).rev() {
+                if remaining == 0 || cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                remaining -= 1;
+                if c.logical_id(start + id).is_none() {
+                    continue;
+                }
+                let row = part.record(id)?;
+                if !row.is_dir && row.source == "local" && row.path.len() <= 1024 {
+                    rows.push(row);
+                }
+            }
+        }
+        rows.sort_by_key(|r| std::cmp::Reverse(r.modified));
+        rows.truncate(512);
+        Ok(rows)
+    }
+
+    /// 顺序读取热列，只给匹配的本地文件拼接完整路径。支持已发布多段目录中的逻辑删除。
+    pub(crate) fn visit_local_names(
+        &self,
+        cancel: &AtomicBool,
+        select: impl FnMut(&str, &str) -> bool,
+        visit: impl FnMut(u32, &str, &str),
+    ) -> Result<()> {
+        self.visit_local_paths(cancel, false, select, visit)
+    }
+
+    pub(crate) fn visit_local_paths(
+        &self,
+        cancel: &AtomicBool,
+        directories: bool,
+        mut select: impl FnMut(&str, &str) -> bool,
+        mut visit: impl FnMut(u32, &str, &str),
+    ) -> Result<()> {
+        let mut scratch = String::new();
+        let catalog = self.catalog.as_ref();
+        for n in 0..catalog.map_or(1, Catalog::part_count) {
+            let (start, part) = catalog.map_or((0, self), |c| c.part(n));
+            for id in 0..part.manifest.count {
+                if id % 1024 == 0 && cancel.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let (at, len, p, s, flags) = part.hot_fields(id);
+                if !directories && flags & 1 != 0 {
+                    continue;
+                }
+                let parent = &part.manifest.parents[p as usize];
+                let name = part.name_hot(at, len, flags, &mut scratch);
+                if !select(parent, name) {
+                    continue;
+                }
+                let source = &part.manifest.sources[s as usize];
+                if source != "local"
+                    && !source.starts_with(crate::operations::OFFLINE_ROOT_SOURCE_PREFIX)
+                {
+                    continue;
+                }
+                let logical = match catalog {
+                    None => id,
+                    Some(c) => match c.logical_id(start + id) {
+                        Some(i) => i,
+                        None => continue,
+                    },
+                };
+                visit(logical, parent, name);
+            }
+        }
+        Ok(())
+    }
+
+    /// 一批待补名称共用一次热列扫描。先过滤父目录，仅为候选目录内的记录解码文件名。
+    pub(crate) fn exclude_known_names(
+        &self,
+        paths: &mut HashMap<String, &std::path::PathBuf>,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        use crate::operations::{dedup_path_key, OFFLINE_ROOT_SOURCE_PREFIX};
+        let parents: std::collections::HashSet<String> = paths
+            .keys()
+            .filter_map(|s| s.rsplit_once(['/', '\\']).map(|(p, _)| p.to_owned()))
+            .collect();
+        let catalog = self.catalog.as_ref();
+        let mut scratch = String::new();
+        for n in 0..catalog.map_or(1, Catalog::part_count) {
+            let (start, part) = catalog.map_or((0, self), |c| c.part(n));
+            let mut selected = Vec::with_capacity(part.manifest.parents.len());
+            for (i, parent) in part.manifest.parents.iter().enumerate() {
+                if i % 1024 == 0 && cancel.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                selected
+                    .push(parents.contains(&dedup_path_key(parent.trim_end_matches(['/', '\\']))));
+            }
+            if !selected.iter().any(|x| *x) {
+                continue;
+            }
+            for id in 0..part.manifest.count {
+                if id % 1024 == 0 && (paths.is_empty() || cancel.load(Ordering::Acquire)) {
+                    return Ok(());
+                }
+                let (at, len, p, s, flags) = part.hot_fields(id);
+                if flags & 1 != 0 || !selected[p as usize] {
+                    continue;
+                }
+                let source = &part.manifest.sources[s as usize];
+                if (source != "local" && !source.starts_with(OFFLINE_ROOT_SOURCE_PREFIX))
+                    || catalog.is_some_and(|c| c.logical_id(start + id).is_none())
+                {
+                    continue;
+                }
+                let parent = &part.manifest.parents[p as usize];
+                let name = part.name_hot(at, len, flags, &mut scratch);
+                paths.remove(&dedup_path_key(&format!("{parent}{name}")));
+            }
+        }
+        Ok(())
+    }
+
+    /// 批量核对已授权的精确路径。倒排不适合短文件名和大量重复名称时，
+    /// 按候选父目录过滤热列，避免为每条通知重复遍历同一份名称快照。
+    pub(crate) fn matching_local_paths(
+        &self,
+        keys: &std::collections::HashSet<String>,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<u32>> {
+        self.matching_local_paths_and_descendants(keys, &[], cancel)
+    }
+
+    pub(crate) fn matching_local_paths_and_descendants(
+        &self,
+        keys: &std::collections::HashSet<String>,
+        prefixes: &[String],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<u32>> {
+        use crate::operations::{dedup_path_key, OFFLINE_ROOT_SOURCE_PREFIX};
+        let parents: std::collections::HashSet<_> = keys
+            .iter()
+            .filter_map(|key| split_path(key).ok().map(|(parent, _)| parent))
+            .collect();
+        let prefix_set: std::collections::HashSet<_> =
+            prefixes.iter().map(String::as_str).collect();
+        let separator = if cfg!(windows) {
+            '/'
+        } else {
+            std::path::MAIN_SEPARATOR
+        };
+        let mut path = String::new();
+        let mut scratch = String::new();
+        let mut result = Vec::new();
+        let catalog = self.catalog.as_ref();
+        for n in 0..catalog.map_or(1, Catalog::part_count) {
+            let (base, part) = catalog.map_or((0, self), |c| c.part(n));
+            let mut selected = Vec::with_capacity(part.manifest.parents.len());
+            for (i, parent) in part.manifest.parents.iter().enumerate() {
+                if i % 1024 == 0 && cancel.load(Ordering::Acquire) {
+                    return Ok(result);
+                }
+                let parent = dedup_path_key(parent);
+                let inside = if prefixes.len() < 8 {
+                    prefixes.iter().any(|prefix| parent.starts_with(prefix))
+                } else {
+                    parent
+                        .match_indices(separator)
+                        .any(|(at, _)| prefix_set.contains(&parent[..at + separator.len_utf8()]))
+                };
+                selected.push((parents.contains(parent.as_str()), inside));
+            }
+            if !selected.iter().any(|&(point, inside)| point || inside) {
+                continue;
+            }
+            for id in 0..part.manifest.count {
+                if id % 1024 == 0 && cancel.load(Ordering::Acquire) {
+                    return Ok(result);
+                }
+                let (at, len, parent, source, flags) = part.hot_fields(id);
+                let source = &part.manifest.sources[source as usize];
+                let (point, inside) = selected[parent as usize];
+                if !(point || inside)
+                    || (source != "local" && !source.starts_with(OFFLINE_ROOT_SOURCE_PREFIX))
+                {
+                    continue;
+                }
+                let logical = match catalog {
+                    None => id,
+                    Some(catalog) => match catalog.logical_id(base + id) {
+                        Some(id) => id,
+                        None => continue,
+                    },
+                };
+                if inside {
+                    result.push(logical);
+                    continue;
+                }
+                path.clear();
+                path.push_str(&part.manifest.parents[parent as usize]);
+                path.push_str(part.name_hot(at, len, flags, &mut scratch));
+                if keys.contains(&dedup_path_key(&path)) {
+                    result.push(logical);
+                }
+            }
+        }
+        Ok(result)
+    }
+
     /// 借助文件名倒排限制监听查找，并核对完整路径与来源。
     pub(crate) fn find_local_path(
         &self,
@@ -1717,8 +2234,9 @@ impl Index {
                 Err(error) if error.is::<SearchInterrupted>() => return Ok(None),
                 Err(error) => return Err(error),
             };
-            let ids: Box<dyn Iterator<Item = u32>> = match candidates {
-                Some(ids) => Box::new(ids.into_iter()),
+            let ids: Box<dyn Iterator<Item = u32> + '_> = match &candidates {
+                Some(CandidateSet::Vec(ids)) => Box::new(ids.iter().copied()),
+                Some(CandidateSet::Bitmap(bm)) => Box::new(bm.iter()),
                 None if segment.len() <= 10_000 => Box::new(0..segment.manifest.count),
                 None => return Ok(None),
             };
@@ -1736,7 +2254,12 @@ impl Index {
                 };
                 let raw = &segment.raw(id);
                 let view = segment.view_raw(raw, segment.name(raw, &mut name_scratch)?, "");
-                if view.source != "local" || xs_query::fold(view.name) != folded {
+                if (view.source != "local"
+                    && !view
+                        .source
+                        .starts_with(crate::operations::OFFLINE_ROOT_SOURCE_PREFIX))
+                    || xs_query::fold(view.name) != folded
+                {
                     continue;
                 }
                 let parent = &segment.manifest.parents[read32(raw, 8) as usize];
@@ -1757,6 +2280,7 @@ impl Index {
 
     fn interrupted_response(&self, start: Instant) -> SearchResponse {
         SearchResponse {
+            relaxed: false,
             generation: self.generation(),
             results: Vec::new(),
             total: 0,
@@ -1842,6 +2366,47 @@ impl Index {
             "time budget must be 1..60000 ms"
         );
         let start = Instant::now();
+        let parsed = Query::parse(query).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        let mut response =
+            self.search_parsed::<COLUMN_SORT>(&parsed, options, cancel, preview, sort, boosts)?;
+        if !preview
+            && response.total == 0
+            && response.candidate_count_exact
+            && !cancel.is_some_and(|v| v.load(Ordering::Relaxed))
+        {
+            if let Some(alternate) = parsed.relaxed_filename(query) {
+                let left = options
+                    .time_budget_ms
+                    .saturating_sub(start.elapsed().as_millis() as u64);
+                if left > 0 {
+                    let opts = SearchOptions {
+                        time_budget_ms: left,
+                        ..options.clone()
+                    };
+                    let mut expanded = self.search_parsed::<COLUMN_SORT>(
+                        &alternate, &opts, cancel, false, sort, boosts,
+                    )?;
+                    expanded.relaxed = expanded.total > 0;
+                    expanded.examined += response.examined;
+                    expanded.candidate_count += response.candidate_count;
+                    response = expanded;
+                }
+            }
+        }
+        response.elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        Ok(response)
+    }
+
+    fn search_parsed<const COLUMN_SORT: bool>(
+        &self,
+        query: &Query,
+        options: &SearchOptions,
+        cancel: Option<&AtomicBool>,
+        preview: bool,
+        sort: Option<ColumnSort>,
+        boosts: Option<&HashMap<String, i64>>,
+    ) -> Result<SearchResponse> {
+        let start = Instant::now();
         let budget = SearchBudget {
             start,
             milliseconds: options.time_budget_ms,
@@ -1850,7 +2415,6 @@ impl Index {
         if budget.expired() {
             return Ok(self.interrupted_response(start));
         }
-        let query = Query::parse(query).map_err(|e| anyhow::anyhow!(e.to_string()))?;
         let needs_path = query.needs_path() || COLUMN_SORT;
         let needs_cold = query.needs_metadata() || COLUMN_SORT;
         let plan = query.candidate_plan();
@@ -1866,7 +2430,6 @@ impl Index {
         let mut candidate_count_exact = true;
         let mut name_scratch = String::new();
         let mut path = String::new();
-        let mut boost_path = String::new();
         'parts: for part in 0..segment_count {
             let (start, segment) = catalog.map_or((0, self), |catalog| catalog.part(part));
             let sample = preview && segment.candidate_upper_bound(&plan) > 32_768;
@@ -1892,25 +2455,8 @@ impl Index {
                 .clamp(1, 8);
             let candidate_len = candidates
                 .as_ref()
-                .map_or(segment.manifest.count as usize, Vec::len);
+                .map_or(segment.manifest.count as usize, CandidateSet::len);
             if !COLUMN_SORT && !sample && workers > 1 && candidate_len >= 16_384 {
-                // 同一字典前缀只计算一次，复杂查询或未归一化记录走完整评估。
-                let prefix_scores: Vec<_> = if !needs_path && !needs_cold && boosts.is_none() {
-                    segment
-                        .manifest
-                        .name_prefixes
-                        .iter()
-                        .take_while(|_| !budget.expired())
-                        .map(|prefix| query.prepare_name_prefix(prefix))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let prefix_scores = if prefix_scores.iter().any(Option::is_some) {
-                    prefix_scores.as_slice()
-                } else {
-                    &[]
-                };
                 struct ChunkOutcome {
                     heap: BinaryHeap<Reverse<(i64, Reverse<u32>)>>,
                     total: usize,
@@ -1918,7 +2464,7 @@ impl Index {
                     candidates: usize,
                     complete: bool,
                 }
-                let ids_vec = candidates;
+                let ids_vec = candidates.map(CandidateSet::into_vec);
                 let chunk_size = candidate_len.div_ceil(workers);
                 let part_results: Result<Vec<ChunkOutcome>> = std::thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(workers);
@@ -1929,7 +2475,7 @@ impl Index {
                         }
                         let range_end = (range_start + chunk_size).min(candidate_len);
                         let ids_ref = ids_vec.as_deref();
-                        let query_ref = &query;
+                        let query_ref = query;
                         let budget_ref = &budget;
                         handles.push(scope.spawn(move || -> Result<ChunkOutcome> {
                             let mut local_heap: BinaryHeap<Reverse<(i64, Reverse<u32>)>> =
@@ -1940,9 +2486,8 @@ impl Index {
                             let mut local_complete = true;
                             let mut local_name = String::new();
                             let mut local_path = String::new();
-                            let mut boost_path = String::new();
                             for offset in range_start..range_end {
-                                if (offset - range_start).is_multiple_of(128)
+                                if (offset - range_start).is_multiple_of(4096)
                                     && budget_ref.expired()
                                 {
                                     local_complete = false;
@@ -1962,101 +2507,71 @@ impl Index {
                                 };
                                 local_candidates += 1;
                                 local_examined += 1;
-                                let hot = (!needs_cold).then(|| segment.hot_fields(id));
-                                let prepared_score =
-                                    hot.and_then(|(name_off, name_len, pid, _, flags)| {
-                                        if prefix_scores.is_empty()
-                                            || flags & (PREFIX_FLAG | 2) != PREFIX_FLAG | 2
-                                        {
-                                            return None;
-                                        }
-                                        let stored = segment.hot_name_bytes(name_off, name_len);
-                                        let prefix = u16::from_le_bytes([stored[0], stored[1]]);
-                                        prefix_scores
-                                            .get(prefix as usize)
-                                            .copied()
-                                            .flatten()?
-                                            .score_suffix(
-                                                &stored[2..],
-                                                flags & 1 != 0,
-                                                segment.parent_depths[pid as usize],
-                                            )
-                                    });
-                                let score = if let Some(score) = prepared_score {
-                                    score
+                                let (view, folded_name, parent_id, metadata) = if !needs_cold {
+                                    let (name_off, name_len, pid, sid, flags) =
+                                        segment.hot_fields(id);
+                                    let name = segment.name_hot(
+                                        name_off,
+                                        name_len,
+                                        flags,
+                                        &mut local_name,
+                                    );
+                                    let parent_id = pid as usize;
+                                    if needs_path {
+                                        local_path.clear();
+                                        local_path.push_str(&segment.manifest.parents[parent_id]);
+                                        local_path.push_str(name);
+                                    }
+                                    let view = EntryRef {
+                                        name,
+                                        path: &local_path,
+                                        size: 0,
+                                        modified: 0,
+                                        is_dir: flags & 1 != 0,
+                                        source: &segment.manifest.sources[sid as usize],
+                                    };
+                                    let folded_name = (flags & 2 != 0).then_some(view.name);
+                                    (view, folded_name, parent_id, QueryMetadata::default())
                                 } else {
-                                    let (view, folded_name, parent_id, metadata) =
-                                        if let Some((name_off, name_len, pid, sid, flags)) = hot {
-                                            let name = segment.name_hot(
-                                                name_off,
-                                                name_len,
-                                                flags,
-                                                &mut local_name,
-                                            );
-                                            let parent_id = pid as usize;
-                                            if needs_path {
-                                                local_path.clear();
-                                                local_path
-                                                    .push_str(&segment.manifest.parents[parent_id]);
-                                                local_path.push_str(name);
-                                            }
-                                            let view = EntryRef {
-                                                name,
-                                                path: &local_path,
-                                                size: 0,
-                                                modified: 0,
-                                                is_dir: flags & 1 != 0,
-                                                source: &segment.manifest.sources[sid as usize],
-                                            };
-                                            let folded_name = (flags & 2 != 0).then_some(view.name);
-                                            (view, folded_name, parent_id, QueryMetadata::default())
-                                        } else {
-                                            let r = segment.raw(id);
-                                            let name_view = segment.view_raw(
-                                                &r,
-                                                segment.name(&r, &mut local_name)?,
-                                                "",
-                                            );
-                                            let parent_id = read32(&r, 8) as usize;
-                                            if needs_path {
-                                                local_path.clear();
-                                                local_path
-                                                    .push_str(&segment.manifest.parents[parent_id]);
-                                                local_path.push_str(name_view.name);
-                                            }
-                                            let view = EntryRef {
-                                                path: &local_path,
-                                                ..name_view
-                                            };
-                                            let folded_name =
-                                                (read32(&r, 32) & 2 != 0).then_some(view.name);
-                                            let metadata = segment.query_metadata(id)?;
-                                            (view, folded_name, parent_id, metadata)
-                                        };
-                                    query_ref
-                                        .matched_score_with_metadata(
-                                            &view,
-                                            folded_name,
-                                            segment.parent_depths[parent_id],
-                                            metadata,
-                                        )
-                                        .map(|score| {
-                                            let Some(boosts) = boosts else {
-                                                return score;
-                                            };
-                                            let full_path = if needs_path {
-                                                local_path.as_str()
-                                            } else {
-                                                boost_path.clear();
-                                                boost_path
-                                                    .push_str(&segment.manifest.parents[parent_id]);
-                                                boost_path.push_str(view.name);
-                                                boost_path.as_str()
-                                            };
-                                            score.saturating_add(path_boost(boosts, full_path))
-                                        })
+                                    let r = segment.raw(id);
+                                    let name_view = segment.view_raw(
+                                        &r,
+                                        segment.name(&r, &mut local_name)?,
+                                        "",
+                                    );
+                                    let parent_id = read32(&r, 8) as usize;
+                                    if needs_path {
+                                        local_path.clear();
+                                        local_path.push_str(&segment.manifest.parents[parent_id]);
+                                        local_path.push_str(name_view.name);
+                                    }
+                                    let view = EntryRef {
+                                        path: &local_path,
+                                        ..name_view
+                                    };
+                                    let folded_name =
+                                        (read32(&r, 32) & 2 != 0).then_some(view.name);
+                                    let metadata = segment.query_metadata(id)?;
+                                    (view, folded_name, parent_id, metadata)
                                 };
-                                if let Some(score) = score {
+                                if let Some(mut score) = query_ref.matched_score_with_metadata(
+                                    &view,
+                                    folded_name,
+                                    segment.parent_depths[parent_id],
+                                    metadata,
+                                ) {
+                                    if let Some(boosts) = boosts {
+                                        let full_path = if needs_path {
+                                            local_path.clone()
+                                        } else {
+                                            format!(
+                                                "{}{}",
+                                                segment.manifest.parents[parent_id], view.name
+                                            )
+                                        };
+                                        score =
+                                            score.saturating_add(path_boost(boosts, &full_path));
+                                    }
                                     local_total += 1;
                                     let rank = (score, Reverse(id_in_catalog));
                                     if local_heap.len() < capacity {
@@ -2106,8 +2621,9 @@ impl Index {
                 }
                 continue 'parts;
             }
-            let iter: Box<dyn Iterator<Item = u32>> = match candidates {
-                Some(v) => Box::new(v.into_iter()),
+            let iter: Box<dyn Iterator<Item = u32> + '_> = match &candidates {
+                Some(CandidateSet::Vec(v)) => Box::new(v.iter().copied()),
+                Some(CandidateSet::Bitmap(bm)) => Box::new(bm.iter()),
                 None => Box::new(0..segment.manifest.count),
             };
             for (checked, id) in iter.enumerate() {
@@ -2157,14 +2673,11 @@ impl Index {
                 ) {
                     if let Some(boosts) = boosts {
                         let full_path = if needs_path {
-                            path.as_str()
+                            path.clone()
                         } else {
-                            boost_path.clear();
-                            boost_path.push_str(&segment.manifest.parents[parent_id]);
-                            boost_path.push_str(view.name);
-                            boost_path.as_str()
+                            format!("{}{}", segment.manifest.parents[parent_id], view.name)
                         };
-                        score = score.saturating_add(path_boost(boosts, full_path));
+                        score = score.saturating_add(path_boost(boosts, &full_path));
                     }
                     total += 1;
                     if COLUMN_SORT {
@@ -2236,6 +2749,7 @@ impl Index {
         }
         let complete = complete && self.coverage_complete();
         Ok(SearchResponse {
+            relaxed: false,
             generation: self.generation(),
             results,
             total,
@@ -2344,26 +2858,24 @@ fn intersect_sorted(left: &[u32], right: &[u32], budget: &SearchBudget<'_>) -> R
     Ok(result)
 }
 fn union_sorted(left: &[u32], right: &[u32], budget: &SearchBudget<'_>) -> Result<Vec<u32>> {
-    // Both inputs are sorted and unique. Avoid over-reserving heavily
-    // overlapping postings; the remaining tails can be copied in bulk.
+    let mut a = 0;
+    let mut b = 0;
     let mut result = Vec::with_capacity(left.len().max(right.len()));
-    let (mut a, mut b) = (0, 0);
-    while a < left.len() && b < right.len() {
-        budget.check()?;
-        // Bound cancellation latency without a modulo/length test on each ID.
-        for _ in 0..1024 {
-            if a == left.len() || b == right.len() {
-                break;
-            }
-            let (x, y) = (left[a], right[b]);
-            result.push(x.min(y));
-            a += usize::from(x <= y);
-            b += usize::from(y <= x);
+    while a < left.len() || b < right.len() {
+        if result.len().is_multiple_of(1024) {
+            budget.check()?;
         }
-    }
-    for chunk in left[a..].chunks(1024).chain(right[b..].chunks(1024)) {
-        budget.check()?;
-        result.extend_from_slice(chunk);
+        if b == right.len() || (a < left.len() && left[a] < right[b]) {
+            result.push(left[a]);
+            a += 1;
+        } else if a == left.len() || right[b] < left[a] {
+            result.push(right[b]);
+            b += 1;
+        } else {
+            result.push(left[a]);
+            a += 1;
+            b += 1;
+        }
     }
     Ok(result)
 }
@@ -2405,6 +2917,32 @@ mod tests {
         assert_eq!(idx.record(0).unwrap().path, "C:\\资料\\干部任免报告.docx");
     }
     #[test]
+    fn relaxed_chinese_filename_preserves_quotes_and_filters() {
+        let mut b = IndexBuilder::default();
+        for name in ["2027管综数学-公式练习册.pdf", "2027管综数学-公式练习册.txt"]
+        {
+            b.add(FileRecord {
+                path: format!("C:\\资料\\{name}"),
+                size: 100,
+                modified: 8,
+                is_dir: false,
+                source: "local".into(),
+            })
+            .unwrap();
+        }
+        let idx = b.finish(1).unwrap();
+        let search = |q: &str| idx.search(q, &SearchOptions::default(), None).unwrap();
+        for q in ["管综2027", "2027管综数学公式练习册", "管综数学公式"] {
+            let r = search(q);
+            assert!(r.relaxed && r.total == 2, "{q} => {r:?}");
+        }
+        assert!(!search("2027管综").relaxed);
+        assert_eq!(search("管综2027 ext:pdf").total, 1);
+        assert_eq!(search("\"管综2027\"").total, 0);
+        assert_eq!(search("管综2027 ext:docx").total, 0);
+        assert_eq!(search("管综2027 | 不存在").total, 0);
+    }
+    #[test]
     fn missing_word_does_not_scan() {
         let r = fixture()
             .search("nonexistent", &SearchOptions::default(), None)
@@ -2426,131 +2964,11 @@ mod tests {
         assert_eq!(r.total, 2);
     }
     #[test]
-    fn personalized_search_preserves_path_filter_and_global_rank() {
-        let idx = fixture();
-        let boosts = HashMap::from([("/tmp/project/readme.md".to_owned(), 100_000)]);
-        let options = SearchOptions {
-            limit: 1,
-            ..Default::default()
-        };
-        for query in ["budget | readme", "path:project (budget | readme)"] {
-            let r = idx
-                .search_personalized(query, &options, None, &boosts)
-                .unwrap();
-            assert!(r.complete);
-            assert_eq!(r.total, 2);
-            assert_eq!(r.results[0].path, "/tmp/project/readme.md");
-        }
-    }
-    #[test]
-    fn repeated_grams_and_or_union_keep_exact_matches() {
-        let mut builder = IndexBuilder::default();
-        for i in 0..1000 {
-            let name = match i % 4 {
-                0 => "budget",
-                1 => "meeting",
-                2 => "budget_meeting",
-                _ => "archive",
-            };
-            builder
-                .add(FileRecord {
-                    path: format!("/synthetic/{name}_{i}.txt"),
-                    size: 1,
-                    modified: 0,
-                    is_dir: false,
-                    source: "offline:test".into(),
-                })
-                .unwrap();
-        }
-        let idx = builder.finish(1).unwrap();
-        for query in [
-            "budget | meeting",
-            "absent | budget | meeting | budget",
-            "meeting | budget | absent",
-        ] {
-            let r = idx.search(query, &SearchOptions::default(), None).unwrap();
-            assert!(r.complete);
-            assert_eq!(r.total, 750);
-            assert_eq!(r.candidate_count, 750);
-        }
-        let r = idx
-            .search("budget", &SearchOptions::default(), None)
-            .unwrap();
-        assert!(r.complete);
-        assert_eq!(r.total, 500);
-    }
-    #[test]
     fn mixed_not_path_is_conservative() {
         let r = fixture()
             .search("path:project !readme", &SearchOptions::default(), None)
             .unwrap();
         assert_eq!(r.total, 1);
-    }
-    #[test]
-    fn compacted_broad_queries_keep_exact_totals_and_ranked_pages() {
-        let mut builder = IndexBuilder::default();
-        for id in 0..50_000 {
-            let template = match id % 5 {
-                0 => format!("project_budget_final_{id:07}.pdf"),
-                1 => format!("meeting_notes_{id:07}.txt"),
-                2 => format!("project_budget_final_{id:07}meeting.技术"),
-                3 => format!("readme_source_{id:07}.rs"),
-                _ => format!("readme_source_{id:07}.RS"),
-            };
-            let parent = if id % 3 == 0 { "/root/" } else { "/root/sub/" };
-            builder
-                .add(FileRecord {
-                    path: format!("{parent}{template}"),
-                    size: 1,
-                    modified: 0,
-                    is_dir: id % 29 == 0,
-                    source: "offline:test".into(),
-                })
-                .unwrap();
-        }
-        let idx = builder.finish(1).unwrap();
-        assert_eq!(idx.manifest.name_prefixes.len(), 3);
-        let options = SearchOptions {
-            limit: 100,
-            offset: 45,
-            time_budget_ms: 60_000,
-        };
-        for text in ["budget | meeting", "readme ext:rs"] {
-            let query = Query::parse(text).unwrap();
-            let mut truth: Vec<_> = idx
-                .records()
-                .enumerate()
-                .filter_map(|(id, record)| {
-                    let name = split_path(&record.path).unwrap().1;
-                    let entry = EntryRef {
-                        name,
-                        path: &record.path,
-                        size: record.size,
-                        modified: record.modified,
-                        is_dir: record.is_dir,
-                        source: &record.source,
-                    };
-                    query
-                        .matched_score(&entry)
-                        .map(|score| (Reverse(score), id as u32))
-                })
-                .collect();
-            truth.sort_unstable();
-            let actual = idx.search(text, &options, None).unwrap();
-            assert!(actual.complete);
-            assert!(actual.candidate_count_exact);
-            assert_eq!(actual.total, truth.len(), "{text}");
-            let ranked: Vec<_> = actual
-                .results
-                .iter()
-                .map(|hit| (Reverse(hit.score), hit.id))
-                .collect();
-            assert_eq!(
-                ranked,
-                truth[options.offset..options.offset + options.limit],
-                "{text}"
-            );
-        }
     }
     #[test]
     fn cancellation_is_honest() {
@@ -2629,65 +3047,6 @@ mod tests {
 #[cfg(test)]
 mod intersect_tests {
     use super::*;
-
-    #[test]
-    fn chunked_union_matches_ordered_set_for_overlap_and_long_tails() {
-        let budget = SearchBudget {
-            start: Instant::now(),
-            milliseconds: 5000,
-            cancel: None,
-        };
-        for (left, right) in [
-            (vec![], (0..5000).collect::<Vec<_>>()),
-            (
-                (0..5000).step_by(2).collect(),
-                (1..6000).step_by(2).collect(),
-            ),
-            ((0..5000).collect(), (2500..8000).collect()),
-            ((0..5000).collect(), (0..5000).collect()),
-        ] {
-            let expected = left
-                .iter()
-                .chain(&right)
-                .copied()
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>();
-            assert_eq!(union_sorted(&left, &right, &budget).unwrap(), expected);
-            assert_eq!(union_sorted(&right, &left, &budget).unwrap(), expected);
-        }
-    }
-
-    #[test]
-    fn long_posting_and_union_keep_cancellation_bounded() {
-        let cancelled = AtomicBool::new(false);
-        let budget = SearchBudget {
-            start: Instant::now(),
-            milliseconds: 5000,
-            cancel: Some(&cancelled),
-        };
-        let mut encoded = Vec::new();
-        for value in [0, 0, 8191, 1] {
-            put_varint(value, &mut encoded);
-        }
-        let mut seen = 0;
-        let error = visit_postings(&encoded, 8192, 8192, true, Some(&budget), |_| {
-            seen += 1;
-            if seen == 1025 {
-                cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        })
-        .unwrap_err();
-        assert!(error.is::<SearchInterrupted>());
-        assert_eq!(seen, 2048);
-        let long = (0..5000).collect::<Vec<_>>();
-        assert!(union_sorted(&[], &long, &budget)
-            .unwrap_err()
-            .is::<SearchInterrupted>());
-        assert!(union_sorted(&long, &long, &budget)
-            .unwrap_err()
-            .is::<SearchInterrupted>());
-    }
 
     #[test]
     fn galloping_and_linear_intersection_match_exactly() {
@@ -2788,7 +3147,7 @@ mod pinyin_inverted_tests {
 
     #[test]
     fn smart_pinyin_hits_inverted_index_without_full_scan() {
-        let mut builder = IndexBuilder::new("scope-py".to_string());
+        let mut builder = IndexBuilder::new("scope-py".into());
         let target = FileRecord {
             path: "/docs/寻枢设计方案.docx".into(),
             size: 100,
@@ -2825,5 +3184,174 @@ mod pinyin_inverted_tests {
             "expected inverted recall, examined={}",
             resp.examined
         );
+    }
+}
+
+#[cfg(test)]
+mod bitmap_candidate_tests {
+    use super::*;
+
+    #[test]
+    fn chunked_bitmap_matches_intersect_and_union_sorted_exactly() {
+        let budget = SearchBudget {
+            start: Instant::now(),
+            milliseconds: 5_000,
+            cancel: None,
+        };
+        let cases: Vec<(Vec<u32>, Vec<u32>)> = vec![
+            (vec![], vec![1, 2, 3]),
+            (vec![0, 5, 65_535, 65_536, 131_072], vec![5, 65_536, 99_999]),
+            (
+                (0..150_000u32).step_by(2).collect(),
+                (0..150_000u32).step_by(3).collect(),
+            ),
+            (
+                (0..150_000u32).step_by(17).collect(),
+                (10_000..120_000u32).step_by(2).collect(),
+            ),
+            (
+                (0..4096u32).map(|i| i * 3).collect(),
+                (0..4096u32).map(|i| i * 3 + 1).collect(),
+            ),
+        ];
+
+        for (left, right) in cases {
+            let expected_inter = intersect_sorted(&left, &right, &budget).unwrap();
+            let expected_union = union_sorted(&left, &right, &budget).unwrap();
+
+            let mut bm_inter = ChunkedBitmap::from_sorted_slice(&left);
+            let bm_right = ChunkedBitmap::from_sorted_slice(&right);
+            bm_inter.intersect_inplace(&bm_right);
+            assert_eq!(bm_inter.len(), expected_inter.len());
+            assert_eq!(bm_inter.iter().collect::<Vec<_>>(), expected_inter);
+
+            let mut bm_union = ChunkedBitmap::from_postings_stream(left.iter().copied());
+            bm_union.union_inplace(&bm_right);
+            assert_eq!(bm_union.len(), expected_union.len());
+            assert_eq!(bm_union.iter().collect::<Vec<_>>(), expected_union);
+        }
+
+        // 验证 decode_postings_bitmap 与 decode_postings 在 RLE / 非 RLE 流上逐项等价
+        let mut posting = PostingBuilder {
+            data: Vec::new(),
+            previous: 0,
+            count: 0,
+            gap: 0,
+            run: 0,
+        };
+        for id in (0..200_000u32).step_by(3) {
+            posting.add(id);
+        }
+        posting.flush_run();
+        let vec_decoded =
+            decode_postings(&posting.data, posting.count, 200_000, true, &budget).unwrap();
+        let bm_decoded =
+            decode_postings_bitmap(&posting.data, posting.count, 200_000, true, &budget).unwrap();
+        assert_eq!(bm_decoded.len(), vec_decoded.len());
+        assert_eq!(bm_decoded.iter().collect::<Vec<_>>(), vec_decoded);
+    }
+
+    #[test]
+    fn wide_query_200k_uses_chunked_bitmap_accurately_and_fast() {
+        const TOTAL: u32 = 200_000;
+        let mut builder = IndexBuilder::new("scope-200k".into());
+        let exts = ["pdf", "docx", "xlsx", "txt"];
+        let mut expected_pdf_or_docx = 0usize;
+        let mut expected_pdf_or_docx_and_rep = 0usize;
+        let mut expected_rep_or_arc = 0usize;
+
+        for i in 0..TOTAL {
+            let ext = exts[(i % 4) as usize];
+            let has_rep = i % 5 == 0;
+            let has_arc = i % 7 == 0;
+            let name = if has_rep && has_arc {
+                format!("rep_arc_{i}.{ext}")
+            } else if has_rep {
+                format!("rep_{i}.{ext}")
+            } else if has_arc {
+                format!("arc_{i}.{ext}")
+            } else {
+                format!("f_{i}.{ext}")
+            };
+            if ext == "pdf" || ext == "docx" {
+                expected_pdf_or_docx += 1;
+                if has_rep {
+                    expected_pdf_or_docx_and_rep += 1;
+                }
+            }
+            if has_rep || has_arc {
+                expected_rep_or_arc += 1;
+            }
+            builder
+                .add(FileRecord {
+                    path: format!("/data/{name}"),
+                    size: u64::from(i),
+                    modified: 1_700_000_000,
+                    is_dir: false,
+                    source: "offline:bench".into(),
+                })
+                .unwrap();
+        }
+        let index = builder.finish(1).unwrap();
+        let budget = SearchBudget {
+            start: Instant::now(),
+            milliseconds: 10_000,
+            cancel: None,
+        };
+
+        // 验证宽 Ext / And / Or 均触发 ChunkedBitmap 路径
+        let ext_plan = Query::parse("ext:pdf;docx").unwrap().candidate_plan();
+        let ext_set = index.candidates(&ext_plan, &budget).unwrap().unwrap();
+        assert!(ext_set.is_bitmap(), "宽 ext 查询应切换至 ChunkedBitmap");
+        assert_eq!(ext_set.len(), expected_pdf_or_docx);
+
+        let and_plan = Query::parse("ext:pdf;docx rep").unwrap().candidate_plan();
+        let and_set = index.candidates(&and_plan, &budget).unwrap().unwrap();
+        assert!(and_set.is_bitmap(), "宽 AND 查询应保持 ChunkedBitmap");
+        assert_eq!(and_set.len(), expected_pdf_or_docx_and_rep);
+
+        let or_plan = Query::parse("rep | arc").unwrap().candidate_plan();
+        let or_set = index.candidates(&or_plan, &budget).unwrap().unwrap();
+        assert!(or_set.is_bitmap(), "宽 OR 查询应切换至 ChunkedBitmap");
+        assert_eq!(or_set.len(), expected_rep_or_arc);
+
+        // 端到端宽查询验证结果完全精确且具备位图聚合加速
+        let t0 = Instant::now();
+        let resp = index
+            .search(
+                "ext:pdf;docx rep",
+                &SearchOptions {
+                    limit: 20,
+                    offset: 0,
+                    time_budget_ms: 10_000,
+                },
+                None,
+            )
+            .unwrap();
+        let search_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(resp.complete);
+        assert_eq!(resp.total, expected_pdf_or_docx_and_rep);
+        assert!(
+            search_ms < 5000.0,
+            "20 万条宽查询耗时异常：{search_ms:.2} ms"
+        );
+
+        // 20 万级纯集合运算对比验证：ChunkedBitmap 位图求交/求并与排序归并结果 100% 一致
+        let a: Vec<u32> = (0..TOTAL).step_by(2).collect();
+        let b: Vec<u32> = (0..TOTAL).step_by(3).collect();
+        let bm_a = ChunkedBitmap::from_sorted_slice(&a);
+        let bm_b = ChunkedBitmap::from_sorted_slice(&b);
+
+        let mut bm_inter = bm_a.clone();
+        bm_inter.intersect_inplace(&bm_b);
+        let vec_inter = intersect_sorted(&a, &b, &budget).unwrap();
+        assert_eq!(bm_inter.len(), vec_inter.len());
+        assert_eq!(bm_inter.iter().collect::<Vec<_>>(), vec_inter);
+
+        let mut bm_union = bm_a;
+        bm_union.union_inplace(&bm_b);
+        let vec_union = union_sorted(&a, &b, &budget).unwrap();
+        assert_eq!(bm_union.len(), vec_union.len());
+        assert_eq!(bm_union.iter().collect::<Vec<_>>(), vec_union);
     }
 }

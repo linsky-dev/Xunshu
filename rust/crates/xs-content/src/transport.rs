@@ -104,21 +104,40 @@ impl Transport {
         body: Vec<u8>,
         cancel: &AtomicBool,
     ) -> Result<Vec<u8>> {
+        self.request_with_timeout(header, body, self.timeout, cancel)
+    }
+
+    /// 按单次请求指定的超时上限发送帧并等待响应（用于为含 OCR 的重型文档放宽时限）。
+    pub(crate) fn request_with_timeout(
+        &self,
+        header: Vec<u8>,
+        body: Vec<u8>,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<u8>> {
         ensure!(!cancel.load(Ordering::Acquire), "受限任务已取消");
         self.requests
             .as_ref()
             .context("受限进程管道已退出")?
             .try_send(Request { header, body })
             .context("受限进程不可用")?;
-        self.receive(cancel)
+        self.receive_with_timeout(timeout, cancel)
     }
 
     pub(crate) fn receive(&self, cancel: &AtomicBool) -> Result<Vec<u8>> {
+        self.receive_with_timeout(self.timeout, cancel)
+    }
+
+    pub(crate) fn receive_with_timeout(
+        &self,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<u8>> {
         let response = self.responses.as_ref().context("受限进程管道已退出")?;
         let start = Instant::now();
         loop {
             ensure!(!cancel.load(Ordering::Acquire), "受限任务已取消");
-            ensure!(start.elapsed() < self.timeout, "受限进程超过时限");
+            ensure!(start.elapsed() < timeout, "受限进程超过时限");
             match response.recv_timeout(Duration::from_millis(2)) {
                 Ok(frame) => return frame,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -145,11 +164,15 @@ impl Drop for Transport {
 fn read_frame(input: &mut impl BufRead, framing: Framing, limit: usize) -> Result<Vec<u8>> {
     if let Framing::Binary = framing {
         let mut prefix = [0_u8; 4];
-        input.read_exact(&mut prefix)?;
+        input
+            .read_exact(&mut prefix)
+            .context("受限进程已退出（可能超出内存或时限预算）")?;
         let size = u32::from_le_bytes(prefix) as usize;
         ensure!(size <= limit, "受限进程返回了过大响应");
         let mut frame = vec![0; size];
-        input.read_exact(&mut frame)?;
+        input
+            .read_exact(&mut frame)
+            .context("受限进程响应中断（可能超出内存或时限预算）")?;
         return Ok(frame);
     }
     let mut frame = Vec::new();

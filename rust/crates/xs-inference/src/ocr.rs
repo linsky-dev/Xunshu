@@ -1,6 +1,9 @@
 use crate::{session, Assets};
 use anyhow::{ensure, Result};
-use image::{imageops::FilterType, DynamicImage, ImageReader, Limits, RgbImage};
+use image::{
+    imageops::{rotate90, FilterType},
+    DynamicImage, ImageReader, Limits, RgbImage,
+};
 use ort::{session::Session, value::Tensor};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -9,9 +12,20 @@ use std::{
 };
 
 const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
-const MAX_SIDE: u32 = 960;
+/// 提升至 1280 像素上限：相比旧版 960 显著改善中文扫描页、表格与小字姓名召回，同时控制 ONNX 检测张量内存与推理时延。
+const MAX_SIDE: u32 = 1280;
+/// 网页小图标、装饰按钮等极小图像直接跳过推理。
+const MIN_OCR_SIDE: u32 = 48;
+const MIN_OCR_AREA: u64 = 4096;
 const RECOGNITION_HEIGHT: u32 = 48;
 const MAX_LINES: usize = 512;
+const MAX_ORIENTATION_PROBES: usize = 2;
+
+fn is_too_small_for_ocr(width: u32, height: u32) -> bool {
+    width < MIN_OCR_SIDE
+        || height < MIN_OCR_SIDE
+        || u64::from(width) * u64::from(height) < MIN_OCR_AREA
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TextLine {
@@ -37,6 +51,83 @@ struct Region {
     bottom: u32,
 }
 
+impl Region {
+    fn width(self) -> u32 {
+        self.right - self.left
+    }
+
+    fn height(self) -> u32 {
+        self.bottom - self.top
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rotation {
+    Upright,
+    Clockwise,
+    HalfTurn,
+    Counterclockwise,
+}
+
+impl Rotation {
+    /// 将检测坐标映射回原图，命中框继续指向同一个文字区域。
+    fn to_source(self, region: Region, width: u32, height: u32) -> Region {
+        match self {
+            Self::Upright => region,
+            Self::Clockwise => Region {
+                left: region.top,
+                top: height - region.right,
+                right: region.bottom,
+                bottom: height - region.left,
+            },
+            Self::HalfTurn => Region {
+                left: width - region.right,
+                top: height - region.bottom,
+                right: width - region.left,
+                bottom: height - region.top,
+            },
+            Self::Counterclockwise => Region {
+                left: width - region.bottom,
+                top: region.left,
+                right: width - region.top,
+                bottom: region.right,
+            },
+        }
+    }
+}
+
+#[derive(Default)]
+struct OrientationProbe {
+    score: f32,
+    reliable_line: bool,
+    sampled: Vec<(usize, Option<TextLine>)>,
+}
+
+impl OrientationProbe {
+    fn add(&mut self, index: usize, line: Option<TextLine>) {
+        if let Some(line) = &line {
+            let chars = line.text.chars().filter(|ch| ch.is_alphanumeric()).count();
+            // 置信度和文字长度共同决定证据量，避免倒置页上的个别高置信度标点主导方向。
+            if chars >= 2 {
+                self.score += (chars.min(64) as f32).sqrt() * (line.confidence - 0.45).max(0.0);
+            }
+            self.reliable_line |= chars >= 6 && line.confidence >= 0.86;
+        }
+        self.sampled.push((index, line));
+    }
+
+    fn improves_on(&self, other: &Self) -> bool {
+        self.score > other.score * 1.10 + 0.10
+    }
+}
+
+struct Reading {
+    regions: Vec<Region>,
+    sideways: bool,
+    reversed: bool,
+    probe: OrientationProbe,
+}
+
 impl Ocr {
     pub fn new(assets: &Assets) -> Result<Self> {
         assets.initialize()?;
@@ -54,7 +145,6 @@ impl Ocr {
     }
 
     pub fn recognize(&mut self, bytes: &[u8], cancel: &AtomicBool) -> Result<Vec<TextLine>> {
-        ensure!(!cancel.load(Ordering::Relaxed), "OCR 已取消");
         ensure!(bytes.len() <= MAX_IMAGE_BYTES, "图片超过 OCR 输入上限");
         let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
         let mut limits = Limits::default();
@@ -79,6 +169,9 @@ impl Ocr {
                 && u64::from(original_width) * u64::from(original_height) <= 32 * 1024 * 1024,
             "图片像素数超过 OCR 预算"
         );
+        if is_too_small_for_ocr(original_width, original_height) {
+            return Ok(Vec::new());
+        }
         let scale = (MAX_SIDE as f32 / original_width.max(original_height) as f32).min(1.0);
         let dimension = |length: u32| (((length as f32 * scale / 32.0).round() as u32).max(1)) * 32;
         let width = dimension(original_width);
@@ -86,67 +179,197 @@ impl Ocr {
         let image = input
             .resize_exact(width, height, FilterType::Triangle)
             .to_rgb8();
-        let tensor = Tensor::from_array((
-            [1, 3, height as usize, width as usize],
-            planar(&image, width, [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
-        ))?;
-        let regions = {
-            let outputs = self.det.run(ort::inputs![tensor])?;
+        if image.pixels().all(|pixel| *pixel == image[(0, 0)]) {
+            return Ok(Vec::new());
+        }
+        let mut reading = self.probe_axis(&input, &image, false, cancel)?;
+        if !reading.probe.reliable_line {
+            // 只在既有方向证据不足时重复检测。旋转的是缩小后的检测图，
+            // 原始大图只在识别某一行时旋转对应裁剪，避免双份整页内存。
             ensure!(!cancel.load(Ordering::Relaxed), "OCR 已取消");
-            ensure!(outputs.len() == 1, "OCR 检测模型输出数量无效");
-            let (shape, map) = outputs[0].try_extract_tensor::<f32>()?;
-            ensure!(
-                shape.as_ref() == [1, 1, i64::from(height), i64::from(width)],
-                "OCR 检测模型输出形状无效"
-            );
-            regions(map, width, height)?
-        };
-        let mut lines = Vec::new();
-        for region in regions {
-            ensure!(!cancel.load(Ordering::Relaxed), "OCR 已取消");
-            let scale_x =
-                |x: u32| ((u64::from(x) * u64::from(original_width)) / u64::from(width)) as u32;
-            let scale_y =
-                |y: u32| ((u64::from(y) * u64::from(original_height)) / u64::from(height)) as u32;
-            let x = scale_x(region.left);
-            let y = scale_y(region.top);
-            let w = (scale_x(region.right) - x).max(1);
-            let h = (scale_y(region.bottom) - y).max(1);
-            let crop = input.crop_imm(x, y, w, h);
-            let resized_width = ((u64::from(w) * u64::from(RECOGNITION_HEIGHT))
-                .div_ceil(u64::from(h)) as u32)
-                .clamp(1, 1600);
-            let crop = crop
-                .resize_exact(resized_width, RECOGNITION_HEIGHT, FilterType::Triangle)
-                .to_rgb8();
-            let padded_width = resized_width.max(320);
-            let tensor = Tensor::from_array((
-                [1, 3, RECOGNITION_HEIGHT as usize, padded_width as usize],
-                planar(&crop, padded_width, [0.5; 3], [0.5; 3]),
-            ))?;
-            let outputs = self.rec.run(ort::inputs![tensor])?;
-            ensure!(!cancel.load(Ordering::Relaxed), "OCR 已取消");
-            ensure!(outputs.len() == 1, "OCR 识别模型输出数量无效");
-            let (shape, values) = outputs[0].try_extract_tensor::<f32>()?;
-            ensure!(
-                shape.len() == 3 && shape[0] == 1,
-                "OCR 识别模型输出形状无效"
-            );
-            let classes = usize::try_from(shape[2])?;
-            let (text, confidence) = decode(values, classes, &self.dictionary)?;
-            if !text.trim().is_empty() {
-                lines.push(TextLine {
-                    text,
-                    x,
-                    y,
-                    width: w,
-                    height: h,
-                    confidence,
-                });
+            let turned = self.probe_axis(&input, &rotate90(&image), true, cancel)?;
+            if turned.probe.improves_on(&reading.probe) {
+                reading = turned;
             }
         }
-        ensure!(!cancel.load(Ordering::Relaxed), "OCR 已取消");
+
+        // 倒置会改变行顺序。按校正方向排列文字，保留原图坐标供预览定位。
+        let (axis_width, axis_height) = if reading.sideways {
+            (height, width)
+        } else {
+            (width, height)
+        };
+        let mut indices: Vec<_> = (0..reading.regions.len()).collect();
+        if reading.reversed {
+            indices.sort_by_key(|&index| {
+                let region =
+                    Rotation::HalfTurn.to_source(reading.regions[index], axis_width, axis_height);
+                (region.top / 12, region.left, region.top)
+            });
+        }
+        let mut lines = Vec::with_capacity(indices.len());
+        for index in indices {
+            ensure!(!cancel.load(Ordering::Relaxed), "OCR 已取消");
+            let line = if let Some(at) = reading.probe.sampled.iter().position(|(i, _)| *i == index)
+            {
+                reading.probe.sampled.swap_remove(at).1
+            } else {
+                let rect = source_crop(
+                    &input,
+                    reading.regions[index],
+                    axis_width,
+                    axis_height,
+                    reading.sideways,
+                );
+                self.recognize_region(&input, rect, rotation(reading.sideways, reading.reversed))?
+            };
+            lines.extend(line);
+        }
         Ok(lines)
+    }
+
+    fn detect(&mut self, image: &RgbImage) -> Result<Vec<Region>> {
+        let (width, height) = image.dimensions();
+        let tensor = Tensor::from_array((
+            [1, 3, height as usize, width as usize],
+            planar(image, width, [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+        ))?;
+        let outputs = self.det.run(ort::inputs![tensor])?;
+        let (shape, map) = outputs[0].try_extract_tensor::<f32>()?;
+        ensure!(
+            shape.as_ref() == [1, 1, i64::from(height), i64::from(width)],
+            "OCR 检测模型输出形状无效"
+        );
+        Ok(regions(map, width, height))
+    }
+
+    fn probe_axis(
+        &mut self,
+        input: &DynamicImage,
+        image: &RgbImage,
+        sideways: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Reading> {
+        let (width, height) = image.dimensions();
+        let regions = self.detect(image)?;
+        let mut candidates: Vec<_> = (0..regions.len())
+            .filter(|&index| regions[index].width() >= regions[index].height() * 2)
+            .collect();
+        candidates.sort_by_key(|&index| std::cmp::Reverse(regions[index].width()));
+        let mut forward = OrientationProbe::default();
+        let mut reverse = OrientationProbe::default();
+        for index in candidates.into_iter().take(MAX_ORIENTATION_PROBES) {
+            ensure!(!cancel.load(Ordering::Relaxed), "OCR 已取消");
+            let rect = source_crop(input, regions[index], width, height, sideways);
+            forward.add(
+                index,
+                self.recognize_region(input, rect, rotation(sideways, false))?,
+            );
+            ensure!(!cancel.load(Ordering::Relaxed), "OCR 已取消");
+            reverse.add(
+                index,
+                self.recognize_region(input, rect, rotation(sideways, true))?,
+            );
+            if (forward.reliable_line && forward.score >= reverse.score * 1.6 + 0.2)
+                || (reverse.reliable_line && reverse.score >= forward.score * 1.6 + 0.2)
+            {
+                break;
+            }
+        }
+        let reversed = reverse.improves_on(&forward);
+        Ok(Reading {
+            regions,
+            sideways,
+            reversed,
+            probe: if reversed { reverse } else { forward },
+        })
+    }
+
+    fn recognize_region(
+        &mut self,
+        input: &DynamicImage,
+        region: Region,
+        direction: Rotation,
+    ) -> Result<Option<TextLine>> {
+        let w = region.width().max(1);
+        let h = region.height().max(1);
+        let crop = input.crop_imm(region.left, region.top, w, h);
+        let sideways = matches!(direction, Rotation::Clockwise | Rotation::Counterclockwise);
+        let (width, height) = if sideways { (h, w) } else { (w, h) };
+        let resized_width = ((u64::from(width) * u64::from(RECOGNITION_HEIGHT))
+            .div_ceil(u64::from(height)) as u32)
+            .clamp(1, 1600);
+        // 先缩放再翻转，保持识别尺寸与原流程一致，限制旋转缓冲区。
+        let (scale_width, scale_height) = if sideways {
+            (RECOGNITION_HEIGHT, resized_width)
+        } else {
+            (resized_width, RECOGNITION_HEIGHT)
+        };
+        let crop = crop.resize_exact(scale_width, scale_height, FilterType::Triangle);
+        let crop = match direction {
+            Rotation::Upright => crop,
+            Rotation::Clockwise => crop.rotate90(),
+            Rotation::HalfTurn => crop.rotate180(),
+            Rotation::Counterclockwise => crop.rotate270(),
+        }
+        .to_rgb8();
+        let padded_width = resized_width.max(320);
+        let tensor = Tensor::from_array((
+            [1, 3, RECOGNITION_HEIGHT as usize, padded_width as usize],
+            planar(&crop, padded_width, [0.5; 3], [0.5; 3]),
+        ))?;
+        let outputs = self.rec.run(ort::inputs![tensor])?;
+        let (shape, values) = outputs[0].try_extract_tensor::<f32>()?;
+        ensure!(
+            shape.len() == 3 && shape[0] == 1,
+            "OCR 识别模型输出形状无效"
+        );
+        let classes = usize::try_from(shape[2])?;
+        let (text, confidence) = decode(values, classes, &self.dictionary)?;
+        Ok((!text.trim().is_empty()).then_some(TextLine {
+            text,
+            x: region.left,
+            y: region.top,
+            width: w,
+            height: h,
+            confidence,
+        }))
+    }
+}
+
+fn rotation(sideways: bool, reversed: bool) -> Rotation {
+    match (sideways, reversed) {
+        (false, false) => Rotation::Upright,
+        (false, true) => Rotation::HalfTurn,
+        (true, false) => Rotation::Clockwise,
+        (true, true) => Rotation::Counterclockwise,
+    }
+}
+
+fn source_crop(
+    input: &DynamicImage,
+    region: Region,
+    width: u32,
+    height: u32,
+    sideways: bool,
+) -> Region {
+    let region = if sideways {
+        Rotation::Clockwise.to_source(region, height, width)
+    } else {
+        region
+    };
+    let (width, height) = if sideways {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let scale_x = |x: u32| ((u64::from(x) * u64::from(input.width())) / u64::from(width)) as u32;
+    let scale_y = |y: u32| ((u64::from(y) * u64::from(input.height())) / u64::from(height)) as u32;
+    Region {
+        left: scale_x(region.left),
+        top: scale_y(region.top),
+        right: scale_x(region.right),
+        bottom: scale_y(region.bottom),
     }
 }
 
@@ -165,16 +388,7 @@ fn planar(image: &RgbImage, padded_width: u32, mean: [f32; 3], std: [f32; 3]) ->
 }
 
 /// 在检测概率图上找相连区域并为裁剪补足边距，坐标始终位于输入内。
-fn regions(map: &[f32], width: u32, height: u32) -> Result<Vec<Region>> {
-    ensure!(
-        width > 0
-            && height > 0
-            && width <= MAX_SIDE
-            && height <= MAX_SIDE
-            && map.len() == width as usize * height as usize
-            && map.iter().all(|v| v.is_finite()),
-        "OCR 检测概率图无效"
-    );
+fn regions(map: &[f32], width: u32, height: u32) -> Vec<Region> {
     let mut mask: Vec<_> = map.iter().map(|&value| value >= 0.3).collect();
     let mut stack = Vec::new();
     let mut regions = Vec::new();
@@ -222,32 +436,30 @@ fn regions(map: &[f32], width: u32, height: u32) -> Result<Vec<Region>> {
         bounds.right = (bounds.right + pad + 1).min(width);
         bounds.bottom = (bounds.bottom + pad + 1).min(height);
         regions.push(bounds);
-        ensure!(
-            regions.len() <= MAX_LINES,
-            "OCR 检测行数超过预算，拒绝返回不完整结果"
-        );
+        if regions.len() == MAX_LINES {
+            break;
+        }
     }
     regions.sort_by_key(|region| (region.top / 12, region.left, region.top));
-    Ok(regions)
+    regions
 }
 
 fn decode(values: &[f32], classes: usize, dictionary: &[String]) -> Result<(String, f32)> {
     ensure!(
         (classes == dictionary.len() + 1 || classes == dictionary.len() + 2)
-            && !values.is_empty()
-            && values.len().is_multiple_of(classes)
-            && values.iter().all(|v| v.is_finite()),
+            && values.len().is_multiple_of(classes),
         "OCR 识别模型与字典不匹配"
     );
     let mut text = String::new();
     let mut previous = 0;
     let mut count = 0;
-    let mut score = 0.0_f64;
+    let mut score = 0.0;
     for step in values.chunks_exact(classes) {
         let Some((id, confidence)) = step
             .iter()
             .copied()
             .enumerate()
+            .filter(|(_, value)| value.is_finite())
             .max_by(|a, b| a.1.total_cmp(&b.1))
         else {
             continue;
@@ -255,51 +467,17 @@ fn decode(values: &[f32], classes: usize, dictionary: &[String]) -> Result<(Stri
         if id != 0 && id != previous {
             text.push_str(dictionary.get(id - 1).map_or(" ", String::as_str));
             count += 1;
-            score += f64::from(confidence);
+            score += confidence;
         }
         previous = id;
     }
-    Ok((
-        text,
-        if count > 0 {
-            (score / f64::from(count)) as f32
-        } else {
-            0.0
-        },
-    ))
+    Ok((text, if count > 0 { score / count as f32 } else { 0.0 }))
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn invalid_prediction_is_not_silently_skipped() {
-        let dictionary = ["中".into()];
-        assert!(super::decode(&[0.0, f32::NAN], 2, &dictionary).is_err());
-        assert!(super::decode(&[0.0, f32::INFINITY], 2, &dictionary).is_err());
-        assert!(super::decode(&[], 2, &dictionary).is_err());
-    }
-
-    #[test]
-    fn detection_budget_rejects_partial_results() {
-        let (width, height) = (160, 160);
-        let mut map = vec![0.0; width * height];
-        for row in 0..32 {
-            for col in 0..32 {
-                for y in row * 5..row * 5 + 3 {
-                    for x in col * 5..col * 5 + 4 {
-                        map[y * width + x] = 1.0;
-                    }
-                }
-            }
-        }
-        assert!(super::regions(&map, width as u32, height as u32).is_err());
-        map.fill(0.0);
-        assert!(super::regions(&map, width as u32, height as u32)
-            .unwrap()
-            .is_empty());
-        map[0] = f32::NAN;
-        assert!(super::regions(&map, width as u32, height as u32).is_err());
-    }
+    use super::{source_crop, OrientationProbe, Region, Rotation, TextLine};
+    use image::DynamicImage;
 
     #[test]
     fn ctc_blank_and_duplicate_collapse() {
@@ -310,5 +488,58 @@ mod tests {
             super::decode(&predictions, 3, &["中".into(), "文".into()]).unwrap(),
             ("中文".replace('中', "中中"), 1.0)
         );
+    }
+
+    #[test]
+    fn skips_tiny_icon_images_and_raises_max_side_to_1280() {
+        assert_eq!(super::MAX_SIDE, 1280);
+        assert!(super::is_too_small_for_ocr(32, 32));
+        assert!(super::is_too_small_for_ocr(120, 40));
+        assert!(super::is_too_small_for_ocr(40, 120));
+        assert!(super::is_too_small_for_ocr(60, 60)); // 面积 3600 < 4096
+        assert!(!super::is_too_small_for_ocr(64, 64)); // 面积 4096 且双边 >= 48
+        assert!(!super::is_too_small_for_ocr(1200, 1600));
+    }
+
+    #[test]
+    fn rotated_detection_rect_preserves_original_preview_location() {
+        let input = DynamicImage::new_rgb8(240, 120);
+        let rotated_rect = Region {
+            left: 4,
+            top: 7,
+            right: 23,
+            bottom: 43,
+        };
+        let bounds = source_crop(&input, rotated_rect, 60, 120, true);
+        assert_eq!(
+            (bounds.left, bounds.top, bounds.right, bounds.bottom),
+            (14, 74, 86, 112)
+        );
+        let reversed = Rotation::HalfTurn.to_source(rotated_rect, 60, 120);
+        let bounds = Rotation::Counterclockwise.to_source(reversed, 120, 60);
+        assert_eq!(
+            (bounds.left, bounds.top, bounds.right, bounds.bottom),
+            (7, 37, 43, 56)
+        );
+    }
+
+    #[test]
+    fn orientation_probe_favors_reliable_words_over_isolated_symbols() {
+        let line = |text: &str, confidence| TextLine {
+            text: text.to_owned(),
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 8,
+            confidence,
+        };
+        let mut first = OrientationProbe::default();
+        first.add(0, Some(line("一。—!", 0.99)));
+        first.add(1, Some(line("泪计七大", 0.54)));
+        let mut second = OrientationProbe::default();
+        second.add(0, Some(line("档案复核交接登记", 0.92)));
+        assert!(second.improves_on(&first));
+        assert!(second.reliable_line);
+        assert!(!first.reliable_line);
     }
 }

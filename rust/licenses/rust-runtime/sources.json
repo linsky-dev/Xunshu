@@ -1,0 +1,12 @@
+{
+  "toolchain": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "source": "official rustup distribution; share/doc/rust",
+  "scope": "Original official distribution standard-library notices; no compiler executable distributed",
+  "files": [
+    {
+      "file": "COPYRIGHT-library.html",
+      "sha256": "5647be074c8edf7339fd863055923a8fc80bc5610a8d4661ec3b767b9d392c27",
+      "bytes": 1499465
+    }
+  ]
+}

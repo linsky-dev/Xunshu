@@ -10,7 +10,6 @@ mod parser;
 mod phonetic;
 pub use phonetic::pinyin_initials;
 mod predicates;
-pub use predicates::category_extensions;
 
 use regex::Regex;
 use std::{borrow::Cow, cell::OnceCell, error::Error, fmt};
@@ -101,86 +100,85 @@ pub fn fold(text: &str) -> String {
     text.nfkc().flat_map(char::to_lowercase).collect()
 }
 
+/// 查重模式（对应 Everything 1.5 风格的 `dupe:` 语法）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DupeMode {
+    /// 按折叠后的文件名查重（`dupe:name`）。
+    Name,
+    /// 按文件字节大小查重（`dupe:size`）。
+    Size,
+    /// 按文件大小与全量 SHA-256 内容查重（`dupe:size;sha256` / `dupe:sha256`）。
+    SizeAndSha256,
+}
+
 #[derive(Debug, Clone)]
 pub struct Query {
     expr: Expr,
     needs_metadata: bool,
-    // Compile only an OR of case-insensitive literal name leaves. All other
-    // expressions retain the general evaluator and its unknown-value rules.
-    literal_name_or: Option<Vec<PreparedNameLiteral>>,
-}
-
-#[derive(Debug, Clone)]
-struct PreparedNameLiteral {
-    needle: String,
-    finder: memchr::memmem::Finder<'static>,
-}
-
-/// 已归一化的文件名前缀足以确定字面量评分时，可省去完整文件名的重建。
-#[derive(Clone, Copy)]
-pub struct PreparedNamePrefix<'a> {
-    score: i64,
-    extensions: Option<&'a [String]>,
-}
-
-impl PreparedNamePrefix<'_> {
-    /// 文件名必须由已归一化的前缀及此后缀拼成。外层 None 表示须完整评估，
-    /// 内层 None 表示确定不匹配。
-    pub fn score_suffix(self, suffix: &[u8], is_dir: bool, depth: usize) -> Option<Option<i64>> {
-        if let Some(extensions) = self.extensions {
-            if is_dir {
-                return Some(None);
-            }
-            // 后缀内最后一个点的前方必有非空前缀，与 extension() 的规则相同。
-            let dot = memchr::memrchr(b'.', suffix)?;
-            let ext = &suffix[dot + 1..];
-            if !ext.is_ascii() {
-                return None;
-            }
-            if !extensions
-                .iter()
-                .any(|candidate| candidate.as_bytes() == ext)
-            {
-                return Some(None);
-            }
-        }
-        Some(Some(score_with_depth(self.score, depth)))
-    }
+    dupe_mode: Option<DupeMode>,
 }
 
 impl Query {
-    fn from_expr(expr: Expr) -> Self {
-        let literal_name_or = if let Expr::Or(parts) = &expr {
-            parts
-                .iter()
-                .map(|part| {
-                    if let Expr::Leaf(Leaf::Text {
-                        field: Field::Name,
-                        pattern:
-                            Pattern::Literal {
-                                needle,
-                                finder,
-                                case_sensitive: false,
-                            },
-                    }) = part
-                    {
-                        Some(PreparedNameLiteral {
-                            needle: needle.clone(),
-                            finder: finder.as_ref().clone(),
-                        })
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Option<Vec<_>>>()
-        } else {
-            None
-        };
-        Self {
-            needs_metadata: expr.needs_metadata(),
-            expr,
-            literal_name_or,
+    /// 仅在名称精确检索确实为空时启用。保留类型约束，不放宽引号、路径、布尔运算及高级语法。
+    pub fn relaxed_filename(&self, raw: &str) -> Option<Self> {
+        if raw.contains(['"', '|', '!', '*', '?', '\\', '/']) || self.dupe_mode.is_some() {
+            return None;
         }
+        let mut next = self.clone();
+        let parts = match &mut next.expr {
+            Expr::And(items) => items.as_mut_slice(),
+            single => std::slice::from_mut(single),
+        };
+        let mut changed = false;
+        for part in parts {
+            match part {
+                Expr::Leaf(Leaf::Directory(_) | Leaf::Extension(_)) => continue,
+                Expr::Leaf(Leaf::Text {
+                    field: Field::Name,
+                    pattern,
+                }) => {
+                    let Pattern::Literal {
+                        needle,
+                        case_sensitive: false,
+                    } = pattern
+                    else {
+                        return None;
+                    };
+                    let compact: String = needle.chars().filter(|&c| !name_separator(c)).collect();
+                    if !compact
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || ('一'..='鿿').contains(&c))
+                        || !compact.chars().any(|c| ('一'..='鿿').contains(&c))
+                        || !(4..=96).contains(&compact.chars().count())
+                    {
+                        return None;
+                    }
+                    // 数字和汉字相邻时允许段间顺序变化。每个数字段仍须完整命中。
+                    let mut chunks = Vec::<String>::new();
+                    let mut numeric = None;
+                    for c in compact.chars() {
+                        if numeric != Some(c.is_ascii_digit()) {
+                            chunks.push(String::new());
+                            numeric = Some(c.is_ascii_digit());
+                        }
+                        chunks.last_mut()?.push(c);
+                    }
+                    let anchor = chunks
+                        .iter()
+                        .filter(|s| s.chars().count() >= 2)
+                        .max_by_key(|s| (s.is_ascii(), s.chars().count()))?;
+                    let anchor: String = anchor.chars().take(2).collect();
+                    *pattern = Pattern::Compact {
+                        anchor,
+                        chunks,
+                        compact,
+                    };
+                    changed = true;
+                }
+                _ => return None,
+            }
+        }
+        changed.then_some(next)
     }
 
     pub fn parse(text: &str) -> Result<Self, QueryError> {
@@ -188,13 +186,26 @@ impl Query {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs().min(i64::MAX as u64) as i64)
             .unwrap_or(0);
-        parser::parse(text, now, true).map(Self::from_expr)
+        parser::parse(text, now, true).map(|parsed| Self {
+            needs_metadata: parsed.expr.needs_metadata(),
+            expr: parsed.expr,
+            dupe_mode: parsed.dupe_mode,
+        })
     }
 
     /// Deterministic entry point for date-dependent saved searches and tests.
-    /// Relative dates are fixed at parse time and interpreted in UTC.
+    /// 注入固定时刻，日期边界与真实查询完全相同。
     pub fn parse_at(text: &str, now_unix_utc: i64) -> Result<Self, QueryError> {
-        parser::parse(text, now_unix_utc, false).map(Self::from_expr)
+        parser::parse(text, now_unix_utc, true).map(|parsed| Self {
+            needs_metadata: parsed.expr.needs_metadata(),
+            expr: parsed.expr,
+            dupe_mode: parsed.dupe_mode,
+        })
+    }
+
+    /// 若查询中包含 `dupe:` 查重指令，返回对应的查重模式；否则返回 `None`。
+    pub fn dupe_mode(&self) -> Option<DupeMode> {
+        self.dupe_mode
     }
 
     /// 普通名字查询可以跳过导入属性解析及附加属性读取。
@@ -254,74 +265,14 @@ impl Query {
         depth: usize,
         metadata: QueryMetadata,
     ) -> Option<i64> {
-        let score = if let Some(literals) = &self.literal_name_or {
-            let normalized;
-            let name = match folded_name {
-                Some(name) => name,
-                None => {
-                    normalized = fold(entry.name);
-                    &normalized
-                }
-            };
-            let mut best = None;
-            for literal in literals {
-                best = best.max(literal_score(name, &literal.needle, &literal.finder));
-                // An exact filename match is the maximum possible literal score.
-                if best == Some(2000) {
-                    break;
-                }
-            }
-            best
-        } else {
-            self.expr
-                .evaluate(&Evaluation::new(entry, folded_name, metadata))
-                .score()
-        };
-        score.map(|score| score_with_depth(score, depth))
-    }
-
-    /// 为非空的已归一化文件名前缀准备字面量评分，保留扩展名过滤。
-    /// 调用方须确认完整文件名等于自身归一化结果。
-    pub fn prepare_name_prefix(&self, prefix: &str) -> Option<PreparedNamePrefix<'_>> {
-        let (name, extensions) = match &self.expr {
-            Expr::And(parts) => match parts.as_slice() {
-                [Expr::Leaf(Leaf::Extension(extensions)), name]
-                | [name, Expr::Leaf(Leaf::Extension(extensions))] => (name, Some(&extensions[..])),
-                _ => return None,
-            },
-            name => (name, None),
-        };
-        if prefix.is_empty() {
-            return None;
-        }
-        let leaves: &[Expr] = match name {
-            Expr::Or(parts) => parts,
-            leaf => std::slice::from_ref(leaf),
-        };
-        let mut known = None;
-        let mut unknown_max = 0;
-        for leaf in leaves {
-            let Expr::Leaf(Leaf::Text {
-                field: Field::Name,
-                pattern:
-                    Pattern::Literal {
-                        needle,
-                        finder,
-                        case_sensitive: false,
-                    },
-            }) = leaf
-            else {
-                return None;
-            };
-            match literal_prefix_score(prefix, needle, finder) {
-                Ok(score) => known = known.max(Some(score)),
-                Err(max) => unknown_max = unknown_max.max(max),
-            }
-        }
-        Some(PreparedNamePrefix {
-            score: known.filter(|&score| score >= unknown_max)?,
-            extensions,
-        })
+        self.expr
+            .evaluate(&Evaluation::new(entry, folded_name, metadata))
+            .score()
+            .map(|score| {
+                score
+                    .saturating_add(50)
+                    .saturating_sub(depth.min(50) as i64)
+            })
     }
 
     pub fn candidate_plan(&self) -> CandidatePlan {
@@ -371,9 +322,13 @@ pub(crate) enum Field {
 
 #[derive(Debug, Clone)]
 pub(crate) enum Pattern {
+    Compact {
+        anchor: String,
+        chunks: Vec<String>,
+        compact: String,
+    },
     Literal {
         needle: String,
-        finder: Box<memchr::memmem::Finder<'static>>,
         case_sensitive: bool,
     },
     Glob {
@@ -629,11 +584,14 @@ impl Leaf {
         match self {
             Self::Text {
                 field: Field::Name,
+                pattern: Pattern::Compact { anchor, .. },
+            } => CandidatePlan::Literal(anchor.clone()),
+            Self::Text {
+                field: Field::Name,
                 pattern:
                     Pattern::Literal {
                         needle,
                         case_sensitive: false,
-                        ..
                     },
             } if !needle.is_empty() => CandidatePlan::Literal(needle.clone()),
             Self::Text {
@@ -671,13 +629,41 @@ impl Leaf {
     }
 }
 
+fn name_separator(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '-' | '_' | '—' | '–' | '·' | ',' | '、' | '.' | '(' | ')' | '[' | ']' | '【' | '】'
+        )
+}
+
 impl Pattern {
     fn score(&self, evaluation: &Evaluation<'_, '_, '_>, field: Field) -> Option<i64> {
         let text = evaluation.raw(field, matches!(self, Self::Regex(_)));
         match self {
+            Self::Compact {
+                anchor,
+                chunks,
+                compact,
+            } => {
+                let hay = evaluation.folded(field);
+                if !hay.contains(anchor.as_str()) {
+                    return None;
+                }
+                let flat: String = hay.chars().filter(|&c| !name_separator(c)).collect();
+                if flat.contains(compact.as_str()) {
+                    return Some(690);
+                }
+                if chunks.len() != 2 || chunks.iter().any(|s| s.chars().count() < 2) {
+                    return None;
+                }
+                chunks
+                    .iter()
+                    .all(|s| flat.contains(s.as_str()))
+                    .then_some(580)
+            }
             Self::Literal {
                 needle,
-                finder,
                 case_sensitive,
             } => {
                 let haystack = if *case_sensitive {
@@ -685,7 +671,8 @@ impl Pattern {
                 } else {
                     evaluation.folded(field)
                 };
-                literal_score(haystack, needle, finder)
+                let allow_extension = field == Field::Name && !evaluation.entry.is_dir;
+                literal_score(haystack, needle, allow_extension)
             }
             Self::Glob {
                 regex,
@@ -710,20 +697,28 @@ impl Pattern {
                 phonetic::fuzzy_score_typo_tolerant(text, needle, 1).map(|s| 460 + s.clamp(0, 450))
             }
             Self::Smart { needle, chars } => {
-                let hay = fold(text);
-                if let Some(pos) = hay.find(needle.as_str()) {
+                let hay = evaluation.folded(field);
+                let allow_extension = field == Field::Name && !evaluation.entry.is_dir;
+                if hay.contains(needle.as_str()) {
                     if hay == needle.as_str() {
                         Some(1000)
-                    } else if pos == 0 {
-                        Some(850)
+                    } else if stem_of(hay) == needle.as_str() {
+                        Some(920)
+                    } else if hay.starts_with(needle.as_str()) {
+                        Some(860)
+                    } else if allow_extension && matches_exact_extension(hay, needle) {
+                        Some(820)
+                    } else if first_boundary_char_pos(hay, needle).is_some() {
+                        Some(760)
                     } else {
                         Some(720)
                     }
                 } else if phonetic::pinyin_matches(text, needle, true) {
                     Some(620)
                 } else {
+                    // 模糊容错分严格压低至 360..=560，绝不超过精确前缀、扩展名、子串或拼音。
                     phonetic::fuzzy_score_typo_tolerant(text, chars, 1)
-                        .map(|s| 460 + s.clamp(0, 450))
+                        .map(|s| 360 + (s.clamp(0, 450) * 200 / 450))
                 }
             }
         }
@@ -783,84 +778,65 @@ impl<'data, 'entry, 'prepared> Evaluation<'data, 'entry, 'prepared> {
     }
 }
 
-fn literal_score(text: &str, needle: &str, finder: &memchr::memmem::Finder<'_>) -> Option<i64> {
-    // Both inputs are valid UTF-8; a nonempty UTF-8 needle cannot start inside
-    // a continuation byte. Empty needles also match at byte zero.
-    let at = finder.find(text.as_bytes())?;
-    Some(literal_score_at(text, needle, at))
+fn stem_of(text: &str) -> &str {
+    text.rsplit_once('.')
+        .map_or(text, |(head, _)| if head.is_empty() { text } else { head })
 }
 
-fn score_with_depth(score: i64, depth: usize) -> i64 {
-    score
-        .saturating_add(50)
-        .saturating_sub(depth.min(50) as i64)
+fn is_word_boundary_char(c: char) -> bool {
+    c.is_whitespace() || !c.is_alphanumeric()
 }
 
-/// Ok 为确定评分，Err 为后缀未知时的评分上界。
-fn literal_prefix_score(
-    prefix: &str,
-    needle: &str,
-    finder: &memchr::memmem::Finder<'_>,
-) -> Result<i64, i64> {
-    match finder.find(prefix.as_bytes()) {
-        Some(0) => match prefix.as_bytes().get(needle.len()) {
-            None => Err(2000),
-            Some(b'.')
-                if !needle.is_empty() && !prefix.as_bytes()[needle.len() + 1..].contains(&b'.') =>
-            {
-                Err(1800)
-            }
-            Some(_) => Ok(1500),
-        },
-        // 任何跨越前缀尾部的新匹配只能出现在已知匹配之后。
-        Some(at) => Ok(literal_score_at(prefix, needle, at)),
-        None if needle.len() > prefix.len() => Err(2000),
-        None => {
-            // 最早可能的新匹配须跨过分界，且不能从 UTF-8 续字节开始。
-            let first_possible = prefix.len() - needle.len() + 1;
-            let position = prefix
-                .char_indices()
-                .take_while(|&(at, _)| at < first_possible)
-                .count();
-            Err(1100 - position.min(200) as i64)
-        }
+fn matches_exact_extension(hay: &str, needle: &str) -> bool {
+    let ext_needle = needle.strip_prefix('.').unwrap_or(needle);
+    !ext_needle.is_empty() && !ext_needle.contains(['.', '/', '\\']) && extension(hay) == ext_needle
+}
+
+fn first_boundary_char_pos(hay: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
     }
-}
-
-fn literal_score_at(text: &str, needle: &str, at: usize) -> i64 {
-    if at == 0 {
-        if text == needle {
-            return 2000;
-        }
-        if !needle.is_empty()
-            && text.as_bytes().get(needle.len()) == Some(&b'.')
-            && !text.as_bytes()[needle.len() + 1..].contains(&b'.')
-        {
-            return 1800;
-        }
-        return 1500;
-    }
-    let prefix = &text[..at];
-    // Count bytes only for ASCII prefixes; preserve Unicode character
-    // counts and boundaries for mixed filenames.
-    let (position, boundary) = if prefix.is_ascii() {
-        (
-            at.min(200) as i64,
-            !prefix.as_bytes()[at - 1].is_ascii_alphanumeric(),
-        )
-    } else {
-        (
-            prefix.chars().count().min(200) as i64,
-            prefix
+    hay.match_indices(needle).find_map(|(at, _)| {
+        (at > 0
+            && hay[..at]
                 .chars()
                 .next_back()
-                .is_some_and(|c| !c.is_alphanumeric()),
-        )
-    };
-    if boundary {
-        return 1100 - position;
+                .is_some_and(is_word_boundary_char))
+        .then(|| hay[..at].chars().count())
+    })
+}
+
+fn literal_score(text: &str, needle: &str, allow_extension: bool) -> Option<i64> {
+    let at = text.find(needle)?;
+    if text == needle {
+        return Some(2000);
     }
-    800 - position
+    if stem_of(text) == needle {
+        return Some(1800);
+    }
+    let exact_ext = allow_extension && matches_exact_extension(text, needle);
+    if at == 0 {
+        if needle.is_empty() {
+            return Some(1500);
+        }
+        let boundary_after = text[needle.len()..]
+            .chars()
+            .next()
+            .is_none_or(is_word_boundary_char);
+        if boundary_after {
+            return Some(1500);
+        }
+        // 精确扩展名命中给予合理边界加分，避免大量粘连前缀文件无条件把正常文档压出首页。
+        return Some(if exact_ext { 1450 } else { 1400 });
+    }
+    if exact_ext {
+        return Some(1450);
+    }
+    if let Some(boundary_pos) = first_boundary_char_pos(text, needle) {
+        return Some(1100 - boundary_pos.min(200) as i64);
+    }
+    let position = text[..at].chars().count().min(200) as i64;
+    Some(800 - position)
 }
 
 pub(crate) fn extension(name: &str) -> &str {
@@ -953,203 +929,243 @@ mod smart_query_tests {
         assert!(Query::parse("typo:repxrt").unwrap().matches(&en));
         assert!(!Query::parse("smart:totallyunrelated").unwrap().matches(&cn));
     }
-}
-
-#[cfg(test)]
-mod literal_finder_tests {
-    use super::*;
 
     #[test]
-    fn compacted_prefix_scores_match_full_filename_evaluation() {
-        for (query, prefix) in [
-            ("budget | meeting", "project_budget_final_"),
-            ("budget | meeting", "meeting_notes_"),
-            ("干部", "干部任免报告_"),
-            ("readme ext:rs", "readme_source_"),
-            ("ext:rs readme", "readme_source_"),
+    fn dupe_directives_parse_and_preserve_underlying_filters() {
+        let pdf = EntryRef {
+            name: "通知.pdf",
+            path: "/docs/通知.pdf",
+            size: 4096,
+            modified: 0,
+            is_dir: false,
+            source: "local",
+        };
+        let txt = EntryRef {
+            name: "notes.txt",
+            path: "/docs/notes.txt",
+            size: 4096,
+            modified: 0,
+            is_dir: false,
+            source: "local",
+        };
+
+        assert_eq!(Query::parse("report").unwrap().dupe_mode(), None);
+        assert_eq!(
+            Query::parse("dupe:name").unwrap().dupe_mode(),
+            Some(DupeMode::Name)
+        );
+        assert_eq!(
+            Query::parse("dupe:size").unwrap().dupe_mode(),
+            Some(DupeMode::Size)
+        );
+        assert_eq!(
+            Query::parse("dupe:sha256").unwrap().dupe_mode(),
+            Some(DupeMode::SizeAndSha256)
+        );
+        assert_eq!(
+            Query::parse("dupe:size;sha256").unwrap().dupe_mode(),
+            Some(DupeMode::SizeAndSha256)
+        );
+        assert_eq!(
+            Query::parse("dupe:SHA256;SIZE").unwrap().dupe_mode(),
+            Some(DupeMode::SizeAndSha256)
+        );
+
+        let combined = Query::parse("ext:pdf dupe:size;sha256").unwrap();
+        assert_eq!(combined.dupe_mode(), Some(DupeMode::SizeAndSha256));
+        assert_eq!(
+            combined.candidate_plan(),
+            CandidatePlan::Ext(vec!["pdf".into()])
+        );
+        assert!(combined.matches(&pdf));
+        assert!(!combined.matches(&txt));
+
+        // 异常与冲突的 dupe: 语法必须显式拒绝
+        for bad in [
+            "dupe:",
+            "dupe:md5",
+            "dupe:name;size",
+            "!dupe:size",
+            "regex:dupe:size",
+            "dupe:name dupe:size",
         ] {
-            let query = Query::parse(query).unwrap();
-            let prepared = query.prepare_name_prefix(prefix).unwrap();
-            for suffix in [
-                "007.rs",
-                "007.txt",
-                "meeting.rs",
-                "budget.rs",
-                "豆瓣.rs",
-                "007.技术",
-                "",
-            ] {
-                for is_dir in [true, false] {
-                    let name = format!("{prefix}{suffix}");
-                    let entry = EntryRef {
-                        name: &name,
-                        path: "/dir/",
-                        size: 0,
-                        modified: 0,
-                        is_dir,
-                        source: "",
-                    };
-                    let score = prepared.score_suffix(suffix.as_bytes(), is_dir, 2);
-                    if let Some(score) = score {
-                        assert_eq!(score, query.matched_score(&entry), "{query:?}: {name}");
-                    } else {
-                        assert!(!is_dir && (suffix.is_empty() || suffix.ends_with("技术")));
-                    }
-                }
-            }
+            assert!(Query::parse(bad).is_err(), "expected error for {bad}");
+        }
+    }
+
+    fn file_entry<'a>(name: &'a str, path: &'a str) -> EntryRef<'a> {
+        EntryRef {
+            name,
+            path,
+            size: 1024,
+            modified: 0,
+            is_dir: false,
+            source: "local",
         }
     }
 
     #[test]
-    fn compacted_prefix_defers_stem_and_possible_higher_score() {
-        for (query, prefix) in [
-            ("abcdefghi", "abcdefghi"),
-            ("abcdefghi", "abcdefghi.part"),
-            ("budget | project_budget_final", "project_budget_"),
-            ("budget | _budget_final_7", "project_budget_final_"),
-            ("budget size:1", "project_budget_final_"),
-            ("case:budget", "project_budget_final_"),
-        ] {
+    fn smart_ranking_is_strictly_monotonic_without_fuzzy_inversion() {
+        let query = Query::parse("smart:xssj").unwrap();
+        let ordered = [
+            ("xssj", "/docs/xssj"),
+            ("xssj.pdf", "/docs/xssj.pdf"),
+            ("xssj_plan.pdf", "/docs/xssj_plan.pdf"),
+            ("方案.xssj", "/docs/方案.xssj"),
+            ("项目_xssj_终稿.pdf", "/docs/项目_xssj_终稿.pdf"),
+            ("myxssjdoc.pdf", "/docs/myxssjdoc.pdf"),
+            ("寻枢设计.docx", "/docs/寻枢设计.docx"),
+            ("xs_demo_sj.txt", "/docs/xs_demo_sj.txt"),
+        ];
+        let scores: Vec<i64> = ordered
+            .iter()
+            .map(|(name, path)| query.score(&file_entry(name, path)))
+            .collect();
+        for (idx, pair) in scores.windows(2).enumerate() {
             assert!(
-                Query::parse(query)
-                    .unwrap()
-                    .prepare_name_prefix(prefix)
-                    .is_none(),
-                "{query} {prefix}"
+                pair[0] > pair[1],
+                "层级 {idx} ({}) 应严格高于层级 {} ({})，scores={scores:?}",
+                ordered[idx].0,
+                idx + 1,
+                ordered[idx + 1].0
+            );
+        }
+        // 即便模糊匹配位于极浅路径、精确子串/拼音位于深层目录，也不得发生评分倒挂。
+        let shallow_fuzzy = query.score(&file_entry("xs_demo_sj.txt", "/xs_demo_sj.txt"));
+        let deep_pinyin = query.score(&file_entry(
+            "寻枢设计.docx",
+            "/a/b/c/d/e/f/g/h/i/j/k/l/寻枢设计.docx",
+        ));
+        assert!(
+            deep_pinyin > shallow_fuzzy,
+            "deep_pinyin={deep_pinyin} must outrank shallow_fuzzy={shallow_fuzzy}"
+        );
+    }
+
+    #[test]
+    fn chinese_numeric_queries_and_prefix_vs_fuzzy_rank_correctly() {
+        // 1. smart:2027管综：精确前缀/子串必须严格高于中间插入字符的模糊容错命中。
+        let smart_2027 = Query::parse("smart:2027管综").unwrap();
+        let smart_names = [
+            "2027管综",
+            "2027管综.pdf",
+            "2027管综数学公式小册子.pdf",
+            "复习_2027管综.pdf",
+            "某年2027管综讲义.pdf",
+            "2027年管综复习资料.pdf",
+        ];
+        let smart_scores: Vec<i64> = smart_names
+            .iter()
+            .map(|name| smart_2027.score(&file_entry(name, "/study/file")))
+            .collect();
+        for pair in smart_scores.windows(2) {
+            assert!(pair[0] > pair[1], "smart:2027管综 scores={smart_scores:?}");
+        }
+
+        // 2. 管综2027：精确主名 > 词边界前缀 > 粘连前缀 > 词边界子串 > 内部子串；
+        //    放宽模式能召回跨段重排的 2027管综数学公式小册子 且同序紧凑匹配排前。
+        let gz_2027 = Query::parse("管综2027").unwrap();
+        let gz_names = [
+            "管综2027.pdf",
+            "管综2027_真题.pdf",
+            "管综2027数学讲义.pdf",
+            "复习-管综2027.pdf",
+            "复习管综2027.pdf",
+        ];
+        let gz_scores: Vec<i64> = gz_names
+            .iter()
+            .map(|name| gz_2027.score(&file_entry(name, "/study/file")))
+            .collect();
+        for pair in gz_scores.windows(2) {
+            assert!(pair[0] > pair[1], "管综2027 scores={gz_scores:?}");
+        }
+        let relaxed = gz_2027.relaxed_filename("管综2027").unwrap();
+        let same_order = relaxed.score(&file_entry("管综-2027.pdf", "/study/管综-2027.pdf"));
+        let swapped = relaxed.score(&file_entry(
+            "2027管综数学公式小册子.pdf",
+            "/study/2027管综数学公式小册子.pdf",
+        ));
+        assert!(same_order > swapped && swapped >= 0);
+
+        // 3. 2027管综数学公式小册子：主名精确命中 > 词边界前缀 > 粘连前缀 > 词边界子串。
+        let booklet = Query::parse("2027管综数学公式小册子").unwrap();
+        let booklet_names = [
+            "2027管综数学公式小册子.pdf",
+            "2027管综数学公式小册子_终版.pdf",
+            "2027管综数学公式小册子汇总.pdf",
+            "资料_2027管综数学公式小册子.pdf",
+        ];
+        let booklet_scores: Vec<i64> = booklet_names
+            .iter()
+            .map(|name| booklet.score(&file_entry(name, "/study/file")))
+            .collect();
+        for pair in booklet_scores.windows(2) {
+            assert!(
+                pair[0] > pair[1],
+                "2027管综数学公式小册子 scores={booklet_scores:?}"
             );
         }
     }
 
-    fn reference(text: &str, needle: &str) -> Option<i64> {
-        let at = text.find(needle)?;
-        if text == needle {
-            return Some(2000);
-        }
-        let stem = text
-            .rsplit_once('.')
-            .map_or(text, |(head, _)| if head.is_empty() { text } else { head });
-        if stem == needle {
-            return Some(1800);
-        }
-        let position = text[..at].chars().count().min(200) as i64;
-        if at == 0 {
-            return Some(1500);
-        }
-        if text[..at]
-            .chars()
-            .next_back()
-            .is_some_and(|c| !c.is_alphanumeric())
-        {
-            return Some(1100 - position);
-        }
-        Some(800 - position)
-    }
-
     #[test]
-    fn prepared_literal_name_or_matches_general_evaluator() {
-        for query in [
-            "budget | meeting",
-            "name:报告 | name:预算",
-            "é | ＢＵＤＧＥＴ",
-            "budget | budget | meeting",
-            "budget | case:Meeting",
-            "budget | ext:pdf",
-            "budget | !meeting",
-            "budget | path:docs",
-            "budget | smart:meeting",
-            "budget | size:>1KB",
-            "budget meeting",
+    fn literal_and_smart_extension_boundary_weighting_rank_documents_properly() {
+        // 验证纯通用词边界与扩展名加权（不含任何样本词硬编码）：
+        // 精确全名 > 精确主名 > 词边界前缀 > 精确扩展名 > 粘连前缀 > 词边界子串 > 内部子串。
+        for (query_text, names) in [
+            (
+                "wps",
+                [
+                    "wps",
+                    "wps.exe",
+                    "wps_使用说明.docx",
+                    "2026年度工作总结.wps",
+                    "wpscloudsvr.dll",
+                    "backup_wps_old.txt",
+                    "mywpsfile.txt",
+                ],
+            ),
+            (
+                "csv",
+                [
+                    "csv",
+                    "csv.py",
+                    "csv_export.txt",
+                    "2026季度销售明细.csv",
+                    "csvparser.dll",
+                    "raw_csv_dump.txt",
+                    "mycsvfile.txt",
+                ],
+            ),
         ] {
-            let parsed = Query::parse_at(query, 1_700_000_000).unwrap();
-            for name in [
-                "",
-                "budget",
-                "budget.pdf",
-                "budget..pdf",
-                "budget_final.pdf",
-                "meeting_budget.txt",
-                "Meeting.txt",
-                ".budget",
-                "干部任免报告.docx",
-                "预算",
-                "ＢＵＤＧＥＴ",
-                "e\u{301}.pdf",
-                "😀报告.pdf",
-                "never",
-            ] {
-                let entry = EntryRef {
-                    name,
-                    path: "/docs/example",
-                    size: 10,
-                    modified: 0,
-                    is_dir: false,
-                    source: "test",
-                };
-                let folded = fold(name);
-                let metadata = QueryMetadata {
-                    size_known: false,
-                    ..QueryMetadata::default()
-                };
-                for prepared in [None, Some(folded.as_str())] {
-                    let expected = parsed
-                        .expr
-                        .evaluate(&Evaluation::new(&entry, prepared, metadata))
-                        .score()
-                        .map(|s| s + 48);
-                    assert_eq!(
-                        parsed.matched_score_with_metadata(&entry, prepared, 2, metadata),
-                        expected,
-                        "{query:?} {name:?}"
-                    );
-                }
-            }
-        }
-        assert!(
-            Query::parse("budget | meeting")
-                .unwrap()
-                .literal_name_or
-                .is_some()
-        );
-        assert!(
-            Query::parse("budget | ext:pdf")
-                .unwrap()
-                .literal_name_or
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn prepared_literal_finder_preserves_unicode_and_exact_scores() {
-        let long_name = format!("{}报告.txt", "甲".repeat(220));
-        let long_ascii = format!("{}-budget.txt", "x".repeat(220));
-        for name in [
-            "",
-            "budget",
-            "budget.pdf",
-            "budget_final.pdf",
-            "meeting_budget.txt",
-            ".budget",
-            "干部任免报告.docx",
-            "甲_报告.pdf",
-            "甲报告.pdf",
-            "e\u{301}.pdf",
-            "😀报告.pdf",
-            &long_name,
-            &long_ascii,
-            "ascii_报告.txt",
-            "abcébudget.txt",
-            "abc😀budget.txt",
-        ] {
-            for needle in [
-                "", "budget", "meeting", ".", "报告", "甲", "😀", "e\u{301}", "é", "absent",
-            ] {
-                let finder = memchr::memmem::Finder::new(needle.as_bytes());
-                assert_eq!(
-                    literal_score(name, needle, &finder),
-                    reference(name, needle),
-                    "{name:?} {needle:?}"
+            let query = Query::parse(query_text).unwrap();
+            let scores: Vec<i64> = names
+                .iter()
+                .map(|name| query.score(&file_entry(name, "/docs/file")))
+                .collect();
+            for pair in scores.windows(2) {
+                assert!(
+                    pair[0] > pair[1],
+                    "query={query_text} names={names:?} scores={scores:?}"
                 );
             }
+        }
+
+        // Smart 模式下精确前缀 > 精确扩展名 > 词边界子串 > 内部子串。
+        let smart_wps = Query::parse("smart:wps").unwrap();
+        let smart_wps_names = [
+            "wps",
+            "wps.exe",
+            "wps_使用说明.docx",
+            "2026年度工作总结.wps",
+            "backup-wps-old.txt",
+            "mywpsfile.txt",
+        ];
+        let smart_wps_scores: Vec<i64> = smart_wps_names
+            .iter()
+            .map(|name| smart_wps.score(&file_entry(name, "/docs/file")))
+            .collect();
+        for pair in smart_wps_scores.windows(2) {
+            assert!(pair[0] > pair[1], "smart:wps scores={smart_wps_scores:?}");
         }
     }
 }

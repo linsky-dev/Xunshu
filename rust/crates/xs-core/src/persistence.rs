@@ -9,10 +9,12 @@ use anyhow::{bail, ensure, Context, Result};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::Cell,
     collections::HashSet,
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 use xs_platform::LocalWriteOutcome;
@@ -25,6 +27,60 @@ const MAX_CATALOG: u64 = 4 * 1024 * 1024;
 const CATALOG_MAGIC: &[u8; 8] = b"XSCAT001";
 const HISTORY: usize = 3;
 const MAX_PRUNE_QUEUE: usize = 256;
+
+/// 不可变名称索引段与分段目录加载的轻量原子统计快照（用于诊断与零重复加载验证）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct SegmentLoadMetrics {
+    /// 实际从磁盘打开、mmap 并执行 CRC32 校验的 `.xsi` 段次数。
+    pub snapshot_disk_opens: u64,
+    /// 命中进程内 `READERS` 弱引用段缓存（跳过重复打开、mmap 与 CRC）的次数。
+    pub cache_hits: u64,
+    /// 实际从磁盘读取并执行 CRC32 校验的 `.xsc` 分段目录次数。
+    pub catalog_reads: u64,
+}
+
+static SNAPSHOT_DISK_OPENS: AtomicU64 = AtomicU64::new(0);
+static SEGMENT_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static CATALOG_DISK_READS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static THREAD_SNAPSHOT_DISK_OPENS: Cell<u64> = const { Cell::new(0) };
+    static THREAD_SEGMENT_CACHE_HITS: Cell<u64> = const { Cell::new(0) };
+    static THREAD_CATALOG_DISK_READS: Cell<u64> = const { Cell::new(0) };
+}
+
+fn record_snapshot_disk_open() {
+    SNAPSHOT_DISK_OPENS.fetch_add(1, Ordering::Relaxed);
+    THREAD_SNAPSHOT_DISK_OPENS.with(|cell| cell.set(cell.get().wrapping_add(1)));
+}
+
+fn record_segment_cache_hit() {
+    SEGMENT_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+    THREAD_SEGMENT_CACHE_HITS.with(|cell| cell.set(cell.get().wrapping_add(1)));
+}
+
+fn record_catalog_disk_read() {
+    CATALOG_DISK_READS.fetch_add(1, Ordering::Relaxed);
+    THREAD_CATALOG_DISK_READS.with(|cell| cell.set(cell.get().wrapping_add(1)));
+}
+
+/// 返回进程内名称索引段与分段目录加载的累计原子统计快照。
+pub fn segment_load_metrics() -> SegmentLoadMetrics {
+    SegmentLoadMetrics {
+        snapshot_disk_opens: SNAPSHOT_DISK_OPENS.load(Ordering::Relaxed),
+        cache_hits: SEGMENT_CACHE_HITS.load(Ordering::Relaxed),
+        catalog_reads: CATALOG_DISK_READS.load(Ordering::Relaxed),
+    }
+}
+
+/// 返回当前线程名称索引段与分段目录加载的累计统计快照（便于并行测试精确断言）。
+pub fn thread_segment_load_metrics() -> SegmentLoadMetrics {
+    SegmentLoadMetrics {
+        snapshot_disk_opens: THREAD_SNAPSHOT_DISK_OPENS.with(Cell::get),
+        cache_hits: THREAD_SEGMENT_CACHE_HITS.with(Cell::get),
+        catalog_reads: THREAD_CATALOG_DISK_READS.with(Cell::get),
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,8 +112,24 @@ struct RecoveryPointer {
     retained: Vec<GenerationFile>,
 }
 
+/// Windows 原子发布指针的短暂共享冲突可以重读。权限失败、无效路径、缺失不能被吞掉。
+fn open_manifest(path: &Path) -> xs_platform::Result<std::fs::File> {
+    #[cfg(windows)]
+    for delay in [1, 2, 4, 8, 16] {
+        match xs_platform::open_local_read(path) {
+            Err(xs_platform::PlatformError::Io { source, .. })
+                if matches!(source.raw_os_error(), Some(32 | 33)) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    xs_platform::open_local_read(path)
+}
+
 fn read_bounded(path: &Path, budget: u64) -> Result<Option<Vec<u8>>> {
-    let file = match xs_platform::open_local_read(path) {
+    let file = match open_manifest(path) {
         Ok(file) => file,
         Err(xs_platform::PlatformError::Io { source, .. })
             if source.kind() == std::io::ErrorKind::NotFound =>
@@ -193,7 +265,7 @@ impl Store {
     pub fn has_snapshot(&self) -> Result<bool> {
         // Path::exists follows links and hides permission / invalid-path errors.
         // A checked read pins the current inode and distinguishes only absence.
-        match xs_platform::open_local_read(&self.dir.join("CURRENT.json")) {
+        match open_manifest(&self.dir.join("CURRENT.json")) {
             Ok(_) => Ok(true),
             Err(xs_platform::PlatformError::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::NotFound =>
@@ -245,7 +317,7 @@ impl Store {
         self.load_generation(&pointer.current())
     }
 
-    fn load_snapshot(&self, file: &GenerationFile) -> Result<Index> {
+    pub(crate) fn load_snapshot(&self, file: &GenerationFile) -> Result<Index> {
         validate_file(file, true)?;
         let index = Index::open_snapshot(self.dir.join(&file.file))?;
         ensure!(
@@ -260,6 +332,7 @@ impl Store {
         ensure!(file.file.ends_with(".xsc"), "invalid catalog filename");
         let bytes = read_bounded(&self.dir.join(&file.file), MAX_CATALOG)?
             .context("missing catalog generation")?;
+        record_catalog_disk_read();
         ensure!(
             bytes.len() >= 12 && &bytes[..8] == CATALOG_MAGIC,
             "invalid catalog header"
@@ -287,23 +360,70 @@ impl Store {
     }
 
     fn load_generation(&self, file: &GenerationFile) -> Result<Index> {
+        Ok(self.load_generation_with_parts(file)?.0)
+    }
+
+    /// 统一加载单 `.xsi` 快照或 `.xsc` 分段目录，复用 `shared_segment` 弱引用缓存，
+    /// 并在加载 `.xsc` 时一并返回已校验的分段清单，避免同一发布事务内二次读盘和 CRC。
+    fn load_generation_with_parts(
+        &self,
+        file: &GenerationFile,
+    ) -> Result<(Index, Option<Vec<GenerationFile>>)> {
         if file.file.ends_with(".xsi") {
-            return self.load_snapshot(file);
+            let part = self.shared_segment(file)?;
+            return Ok((Catalog::single(part)?, None));
         }
         let manifest = self.read_catalog(file)?;
         let parts = manifest
             .parts
             .iter()
-            .map(|part| self.load_snapshot(part))
+            .map(|part| self.shared_segment(part))
             .collect::<Result<_>>()?;
-        Catalog::assemble(
+        let index = Catalog::assemble(
             file.generation,
             manifest.scope_token,
             manifest.partial_coverage,
             manifest.journal,
             parts,
             manifest.deleted,
-        )
+        )?;
+        Ok((index, Some(manifest.parts)))
+    }
+
+    // 仅复用仍由本进程的读者持有、文件身份和修订均未变化的不可变段。
+    // 弱引用不延长映射生命周期，首次加载及换版仍运行原有完整校验。
+    pub(crate) fn shared_segment(&self, file: &GenerationFile) -> Result<std::sync::Arc<Index>> {
+        use std::collections::HashMap;
+        use std::sync::{Arc, LazyLock, Mutex, Weak};
+        use xs_platform::FileRevision;
+        type Segments = HashMap<PathBuf, (FileRevision, Weak<Index>)>;
+        static READERS: LazyLock<Mutex<Segments>> = LazyLock::new(Default::default);
+        validate_file(file, true)?;
+        let path = self.dir.join(&file.file);
+        let revision = FileRevision::at_path(&path)?;
+        let shared = READERS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&path)
+            .and_then(|(old, reader)| (*old == revision).then(|| reader.upgrade()).flatten());
+        if let Some(index) = shared {
+            ensure!(index.generation() == file.generation, "复用段代次错误");
+            record_segment_cache_hit();
+            return Ok(index);
+        }
+        let index = Arc::new(self.load_snapshot(file)?);
+        ensure!(
+            FileRevision::at_path(&path)? == revision,
+            "加载期间索引段发生变化"
+        );
+        let mut readers = READERS.lock().unwrap_or_else(|p| p.into_inner());
+        if readers.len() >= MAX_PARTS * 2 {
+            readers.retain(|_, (_, reader)| reader.strong_count() > 0);
+        }
+        if readers.len() < MAX_PARTS * 2 {
+            readers.insert(path, (revision, Arc::downgrade(&index)));
+        }
+        Ok(index)
     }
 
     pub fn publish(&self, index: &Index) -> Result<PublicationOutcome> {
@@ -335,6 +455,100 @@ impl Store {
             std::process::id()
         );
         Ok(GenerationFile { file, generation })
+    }
+
+    /// 未发布段只出现在续扫清单中。最终一次切换 CURRENT，避免把半轮结果当作完整覆盖。
+    pub(crate) fn stage_scan(&self, index: &Index) -> Result<GenerationFile> {
+        let file = self.allocate_file(index.generation(), "xsi")?;
+        index.write_snapshot(self.dir.join(&file.file))?;
+        Ok(file)
+    }
+
+    pub(crate) fn retire_scan(&self, parts: Vec<GenerationFile>) -> Result<()> {
+        let _lock = self.lock()?;
+        for part in &parts {
+            validate_file(part, true)?;
+        }
+        if let Some(pointer) = self.read_pointer()? {
+            let mut protected = HashSet::new();
+            for file in pointer.retained() {
+                self.retain_physical(&file, &mut protected)?;
+            }
+            for part in parts {
+                if !protected.contains(&part.file) {
+                    let _ = xs_platform::remove_local_file(&self.dir.join(part.file));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn publish_scan(
+        &self,
+        base: u64,
+        mut parts: Vec<GenerationFile>,
+        tail: &Index,
+        deleted: Vec<u32>,
+    ) -> Result<PublicationOutcome> {
+        self.reject_m1_write()?;
+        let _lock = self.lock()?;
+        let previous = self.read_pointer()?.context("原名称快照已移除")?;
+        ensure!(
+            previous.version != 1 && previous.generation == base && tail.generation() > base,
+            "校准期间名称快照已改变，保留原有快照"
+        );
+        let history = previous.retained().take(HISTORY).collect();
+        if parts.is_empty() {
+            ensure!(deleted.is_empty(), "仅尾段的校准不可包含物理删除项");
+            return self.publish_full(tail, history);
+        }
+        ensure!(
+            parts.len() < MAX_PARTS
+                && parts.windows(2).all(|p| p[0].generation < p[1].generation)
+                && parts
+                    .last()
+                    .is_some_and(|p| p.generation < tail.generation()),
+            "续扫分段顺序异常"
+        );
+        let mut count = tail.len();
+        for part in &parts {
+            // 复用本进程已校验的暂存段缓存，减少续扫终态发布的重复 mmap 与 CRC。
+            let segment = self.shared_segment(part)?;
+            ensure!(
+                segment.scope_token() == tail.scope_token(),
+                "续扫范围不一致"
+            );
+            count = count
+                .checked_add(segment.len())
+                .context("名称索引条数溢出")?;
+        }
+        ensure!(count <= u32::MAX as usize, "名称条数超限");
+        ensure!(
+            deleted.len() <= MAX_DELETED
+                && deleted.windows(2).all(|pair| pair[0] < pair[1])
+                && deleted
+                    .last()
+                    .is_none_or(|id| (*id as usize) < count - tail.len()),
+            "校准删除遮罩异常"
+        );
+        parts.push(self.stage_scan(tail)?);
+        let manifest = CatalogFile {
+            version: 1,
+            scope_token: tail.scope_token().to_owned(),
+            partial_coverage: !tail.coverage_complete(),
+            journal: None,
+            parts,
+            deleted,
+        };
+        let file = self.allocate_file(tail.generation(), "xsc")?;
+        let bytes = serde_json::to_vec(&manifest)?;
+        ensure!(bytes.len() as u64 + 12 <= MAX_CATALOG, "续扫清单过大");
+        let write = xs_platform::write_local_new(&self.dir.join(&file.file), |out| {
+            out.write_all(CATALOG_MAGIC)?;
+            out.write_all(&crc32fast::hash(&bytes).to_le_bytes())?;
+            out.write_all(&bytes)
+        })?;
+        self.commit(file, history, write)
     }
 
     fn publish_full(
@@ -514,7 +728,7 @@ impl Store {
                 && additions.generation() > expected_generation,
             "增量基代次已过期"
         );
-        let current = self.load_generation(&pointer.current())?;
+        let (current, loaded_parts) = self.load_generation_with_parts(&pointer.current())?;
         ensure!(
             current.scope_token() == additions.scope_token() && additions.catalog.is_none(),
             "增量范围或来源不一致"
@@ -541,12 +755,34 @@ impl Store {
         let complete =
             (initial_scan_finished || current.coverage_complete()) && additions.coverage_complete();
         let mut deleted = Vec::new();
-        let mut parts = if let Some(catalog) = &current.catalog {
+        // 复用写锁内刚通过 CRC 校验的分段清单，避免对同一 .xsc 执行第二次读盘和校验。
+        let mut parts = if let Some(catalog_parts) = loaded_parts {
+            let catalog = current.catalog.as_ref().context("缺少分段目录")?;
             deleted.extend_from_slice(catalog.deleted());
-            self.read_catalog(&pointer.current())?.parts
+            catalog_parts
         } else {
             vec![pointer.current()]
         };
+        // 长时间增量发布时优先合并相邻小段，保持物理顺序和删除位图不变。
+        // 达到段数限制也无需在单次后台事务里重建整盘名称。
+        if parts.len() == MAX_PARTS
+            && deleted.len().saturating_add(deleted_ids.len()) <= MAX_DELETED
+        {
+            let cat = current.catalog.as_ref().context("缺少分段目录")?;
+            let at = (0..parts.len() - 1)
+                .min_by_key(|&i| cat.part(i).1.len() + cat.part(i + 1).1.len())
+                .context("缺少可合并的相邻段")?;
+            let mut merged = IndexBuilder::new(additions.scope_token().to_owned());
+            merged.set_coverage_complete(false);
+            for i in at..=at + 1 {
+                let part = cat.part(i).1;
+                for id in 0..part.len() as u32 {
+                    merged.add_from_index(part, id)?;
+                }
+            }
+            let combined = self.stage_scan(&merged.finish(parts[at + 1].generation)?)?;
+            parts.splice(at..=at + 1, [combined]);
+        }
         let compact = parts.len() == MAX_PARTS
             || deleted.len().saturating_add(deleted_ids.len()) > MAX_DELETED;
         if compact {
@@ -656,6 +892,9 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<LocalWriteOutcome> {
 
 impl Index {
     pub fn write_snapshot(&self, path: impl AsRef<Path>) -> Result<LocalWriteOutcome> {
+        if let Some(single) = self.catalog.as_ref().and_then(Catalog::single_part) {
+            return single.write_snapshot(path);
+        }
         ensure!(
             self.catalog.is_none(),
             "分段目录必须由 Store 写入或合并后导出"
@@ -698,6 +937,7 @@ impl Index {
     }
     pub fn open_snapshot(path: impl AsRef<Path>) -> Result<Self> {
         let file = xs_platform::open_local_read(path.as_ref())?;
+        record_snapshot_disk_open();
         let len = file.metadata()?.len();
         ensure!(
             (HEADER as u64..=MAX_SNAPSHOT).contains(&len),
@@ -778,6 +1018,140 @@ mod tests {
         b.finish(generation).unwrap()
     }
     #[test]
+    fn merging_adjacent_segments_keeps_physical_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let make = |i: u64| {
+            let mut b = IndexBuilder::default();
+            b.add(FileRecord {
+                path: format!("/test/{i}.txt"),
+                size: i,
+                modified: 1,
+                is_dir: false,
+                source: "offline:test".into(),
+            })
+            .unwrap();
+            b.finish(i).unwrap()
+        };
+        store.publish(&make(1)).unwrap();
+        let end = MAX_PARTS as u64;
+        let parts = (2..end)
+            .map(|i| store.stage_scan(&make(i)).unwrap())
+            .collect();
+        store
+            .publish_scan(1, parts, &make(end), Vec::new())
+            .unwrap();
+        store.publish_delta(end, &[0, 4], &make(end + 1)).unwrap();
+        store.publish_delta(end + 1, &[1], &make(end + 2)).unwrap();
+        let ids: Vec<_> = store.load().unwrap().records().map(|r| r.size).collect();
+        assert_eq!(
+            ids,
+            (2..=end + 2)
+                .filter(|i| ![2, 4, 6].contains(i))
+                .collect::<Vec<_>>()
+        );
+    }
+    #[test]
+    fn repeated_publications_share_only_unchanged_live_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.publish(&index(1)).unwrap();
+        store.publish_delta(1, &[], &index(2)).unwrap();
+        let before = store.load().unwrap();
+        let part = store
+            .read_catalog(&store.read_pointer().unwrap().unwrap().current())
+            .unwrap()
+            .parts
+            .remove(0);
+        let held = store.shared_segment(&part).unwrap();
+        let weak = std::sync::Arc::downgrade(&held);
+        drop(held);
+        store.publish_delta(2, &[], &index(3)).unwrap();
+        let after = store.load().unwrap();
+        assert!(std::ptr::eq(
+            before.catalog.as_ref().unwrap().part(0).1,
+            after.catalog.as_ref().unwrap().part(0).1
+        ));
+        let mut bad = part.clone();
+        bad.generation = 2;
+        assert!(store.shared_segment(&bad).is_err());
+        drop(before);
+        drop(after);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn single_snapshot_and_delta_publication_reuse_cached_segments_without_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let first_pub = store.publish(&index(1)).unwrap();
+
+        let global_before = segment_load_metrics();
+        let m0 = thread_segment_load_metrics();
+        let g1 = store.load().unwrap();
+        let m1 = thread_segment_load_metrics();
+        // 首次加载单 .xsi 必须实际开盘并执行完整 CRC 校验。
+        assert_eq!(m1.snapshot_disk_opens - m0.snapshot_disk_opens, 1);
+        assert_eq!(m1.cache_hits - m0.cache_hits, 0);
+        assert_eq!(m1.catalog_reads - m0.catalog_reads, 0);
+
+        let g1_file = store.read_pointer().unwrap().unwrap().current();
+        let held_g1 = store.shared_segment(&g1_file).unwrap();
+        let weak_g1 = std::sync::Arc::downgrade(&held_g1);
+        drop(held_g1);
+
+        // 持有单 .xsi 的 g1 时执行 publish_delta：写锁内应命中缓存，零重复开盘。
+        let m2 = thread_segment_load_metrics();
+        let pub2 = store.publish_delta(1, &[], &index(2)).unwrap();
+        let m3 = thread_segment_load_metrics();
+        assert_eq!(m3.snapshot_disk_opens - m2.snapshot_disk_opens, 0);
+        assert_eq!(m3.cache_hits - m2.cache_hits, 1);
+        // 加载阶段对单 .xsi 无需读 .xsc；若提交后持久化确认触发 prune_after_commit，则仅校验新 gen-2.xsc 一次。
+        assert_eq!(m3.catalog_reads - m2.catalog_reads, u64::from(pub2.durable));
+
+        // 加载第 2 代 .xsc：只打开新增的 gen-2 段，gen-1 段命中缓存且指针同一。
+        let g2 = store.load().unwrap();
+        let m4 = thread_segment_load_metrics();
+        assert_eq!(m4.snapshot_disk_opens - m3.snapshot_disk_opens, 1);
+        assert_eq!(m4.cache_hits - m3.cache_hits, 1);
+        assert_eq!(m4.catalog_reads - m3.catalog_reads, 1);
+        assert!(std::ptr::eq(
+            g1.catalog.as_ref().unwrap().part(0).1,
+            g2.catalog.as_ref().unwrap().part(0).1
+        ));
+
+        // 持有 g2 时继续 publish_delta：两个未变段均命中缓存，写锁内不再对旧 .xsc 执行二次读盘 CRC。
+        let pub3 = store.publish_delta(2, &[], &index(3)).unwrap();
+        let m5 = thread_segment_load_metrics();
+        assert_eq!(m5.snapshot_disk_opens - m4.snapshot_disk_opens, 0);
+        assert_eq!(m5.cache_hits - m4.cache_hits, 2);
+        // 写锁内 load_generation_with_parts 读旧 .xsc 1 次（不再二次 read_catalog）；
+        // 若触发 prune_after_commit，再读取 retained 中的 gen-3.xsc 与 gen-2.xsc 共 2 次。
+        assert_eq!(
+            m5.catalog_reads - m4.catalog_reads,
+            1 + if pub3.durable { 2 } else { 0 }
+        );
+
+        let global_after = segment_load_metrics();
+        assert!(global_after.cache_hits >= global_before.cache_hits + 4);
+        assert!(global_after.snapshot_disk_opens >= global_before.snapshot_disk_opens + 2);
+
+        // 释放所有读者后弱引用立即失效，旧代次不会常驻内存；文件损坏仍会被重新检出。
+        drop(g1);
+        drop(g2);
+        assert!(weak_g1.upgrade().is_none());
+
+        let mut bytes = fs::read(&first_pub.path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        fs::write(&first_pub.path, bytes).unwrap();
+        assert!(
+            store.load().is_err(),
+            "损坏的旧段在失效后必须重新检出 CRC 错误"
+        );
+    }
+
+    #[test]
     fn published_snapshot_is_mapped_and_searchable() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
@@ -831,6 +1205,28 @@ mod tests {
         fs::write(&p, bytes).unwrap();
         assert!(Index::open_snapshot(&p).is_err());
     }
+    #[cfg(windows)]
+    #[test]
+    fn manifest_recovers_from_short_sharing_conflict_but_not_missing_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("CURRENT.json");
+        assert!(read_bounded(&file, 16).unwrap().is_none());
+        std::fs::write(&file, b"published").unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            drop(lock);
+        });
+        let got = read_bounded(&file, 16);
+        release.join().unwrap();
+        assert_eq!(got.unwrap().unwrap(), b"published");
+    }
+
     #[test]
     fn bad_pointer_cannot_escape_store() {
         let dir = tempfile::tempdir().unwrap();

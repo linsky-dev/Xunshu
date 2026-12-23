@@ -1,6 +1,10 @@
 #![cfg(all(
     target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "loongarch64"
+    )
 ))]
 
 use std::{
@@ -14,7 +18,16 @@ use std::{
 fn tcp_udp_blocked_and_local_ipc_survives() {
     const CHILD: &str = "XUNSHU_OFFLINE_TEST_CHILD";
     if std::env::var_os(CHILD).is_some() {
+        let before = xs_runtime::offline_policy_summary();
+        assert!(before.kernel_sandbox_supported);
+        assert!(!before.kernel_sandbox_active);
+
         assert!(xs_runtime::enforce_offline().unwrap());
+
+        let after = xs_runtime::offline_policy_summary();
+        assert!(after.kernel_sandbox_active);
+        assert!(after.policy_description.contains("AF_UNIX"));
+
         for address in ["127.0.0.1:0", "[::1]:0"] {
             assert_eq!(
                 TcpListener::bind(address).unwrap_err().raw_os_error(),
